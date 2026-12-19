@@ -38,7 +38,9 @@
     pickerInput: $('pickerInput'),
     pickerResults: $('pickerResults'),
     pickerEmpty: $('pickerEmpty'),
-    btnClosePicker: $('btnClosePicker')
+    btnClosePicker: $('btnClosePicker'),
+    btnTheme: $('btnTheme'),
+    contextMenu: $('contextMenu')
   };
 
   const state = {
@@ -56,12 +58,18 @@
     picker: null,         // { target: 'root' | folderId, matches: [], index }
     drag: null,           // { scope: 'root' | 'folder', index, folderId? }
     renaming: false,
-    toastTimer: null
+    toastTimer: null,
+    themePref: 'auto',
+    systemTheme: 'light',
+    effectiveTheme: 'light',
+    appliedTheme: null,
+    contextMenu: null
   };
 
   const nameCollator = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' });
   const searchKeyCache = new Map();
   const RECENT_KEY = 'lumen.recent.v1';
+  const THEME_KEY = 'lumen.theme.v1';
   let uidSeq = 0;
 
   /* ─────────────── pinyin search keys ─────────────── */
@@ -148,6 +156,44 @@
     state.toastTimer = setTimeout(() => { el.toast.hidden = true; }, ms);
   }
 
+  /* ─────────────── appearance: auto / dark / light ─────────────── */
+  const THEME_LABEL = { auto: '跟随系统', dark: '深色', light: '浅色' };
+
+  function applyTheme() {
+    const pref = state.themePref;
+    const effective = pref === 'auto' ? state.systemTheme : pref;
+    state.effectiveTheme = effective;
+    const root = document.documentElement;
+    root.dataset.theme = effective;
+    root.dataset.themePref = pref;
+    if (el.btnTheme) {
+      const now = effective === 'dark' ? '深色' : '浅色';
+      const title = `主题：${THEME_LABEL[pref]}${pref === 'auto' ? `（当前${now}）` : ''} · 点击切换`;
+      el.btnTheme.title = title;
+      el.btnTheme.setAttribute('aria-label', title);
+    }
+    if (state.appliedTheme !== effective && typeof window.lumen.setTheme === 'function') {
+      state.appliedTheme = effective;
+      try {
+        const p = window.lumen.setTheme(effective);
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (_) {}
+    }
+  }
+
+  function setThemePref(pref) {
+    state.themePref = ['auto', 'dark', 'light'].includes(pref) ? pref : 'auto';
+    try { localStorage.setItem(THEME_KEY, state.themePref); } catch (_) {}
+    applyTheme();
+  }
+
+  function cycleThemePref() {
+    const order = ['auto', 'dark', 'light'];
+    const next = order[(order.indexOf(state.themePref) + 1) % order.length];
+    setThemePref(next);
+    showToast(next === 'auto' ? `主题：跟随系统（当前${state.effectiveTheme === 'dark' ? '深色' : '浅色'}）` : `主题：${THEME_LABEL[next]}`, 1500);
+  }
+
   /* ─────────────── apps & layout ─────────────── */
   function setApps(apps) {
     if (!Array.isArray(apps)) return;
@@ -158,7 +204,7 @@
       const id = String(a.appId);
       if (seen.has(id)) continue;
       seen.add(id);
-      deduped.push({ type: 'app', name: String(a.name), appId: id, icon: a.icon || null });
+      deduped.push({ type: 'app', name: String(a.name), appId: id, icon: a.icon || null, target: a.target || null });
     }
     deduped.sort((a, b) => nameCollator.compare(a.name, b.name));
     state.apps = deduped;
@@ -872,6 +918,125 @@
     } catch (_) {}
   }
 
+  /* ─────────────── context menu ─────────────── */
+  function closeContextMenu() {
+    if (!el.contextMenu || el.contextMenu.hidden) return;
+    el.contextMenu.hidden = true;
+    el.contextMenu.innerHTML = '';
+    state.contextMenu = null;
+  }
+
+  function addMenuEntry(label, handler, detail) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('role', 'menuitem');
+    btn.textContent = label;
+    if (detail) {
+      const hint = document.createElement('span');
+      hint.className = 'menu-detail';
+      hint.textContent = detail;
+      btn.appendChild(hint);
+    }
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeContextMenu();
+      Promise.resolve().then(handler).catch((err) => showToast(String(err && err.message || err), 2600, 'error'));
+    });
+    el.contextMenu.appendChild(btn);
+    return btn;
+  }
+
+  function addMenuSeparator() {
+    const sep = document.createElement('div');
+    sep.className = 'menu-sep';
+    sep.setAttribute('role', 'separator');
+    el.contextMenu.appendChild(sep);
+  }
+
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch (_) { return false; }
+  }
+
+  function placeContextMenu(ev) {
+    el.contextMenu.hidden = false;
+    el.contextMenu.style.left = '0px';
+    el.contextMenu.style.top = '0px';
+    const w = el.contextMenu.offsetWidth;
+    const h = el.contextMenu.offsetHeight;
+    const pad = 8;
+    const x = Math.max(pad, Math.min(ev.clientX, window.innerWidth - w - pad));
+    const y = Math.max(pad, Math.min(ev.clientY, window.innerHeight - h - pad));
+    el.contextMenu.style.left = x + 'px';
+    el.contextMenu.style.top = y + 'px';
+    const first = el.contextMenu.querySelector('button:not(:disabled)');
+    if (first) first.focus({ preventScroll: true });
+  }
+
+  function openAppContextMenu(ev, item, scope, index, folderId) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    closeContextMenu();
+    const fresh = state.appIndex.get(item.appId) || item;
+    const target = fresh.target || item.target || null;
+    state.contextMenu = { type: 'app', appId: item.appId, scope, index, folderId: folderId || null };
+
+    addMenuEntry('打开', () => launch(item));
+    const locate = addMenuEntry('打开文件所在位置', async () => {
+      try { await window.lumen.revealApp(item.appId); }
+      catch (err) { showToast(String(err || '找不到该应用的位置'), 2600, 'error'); }
+    });
+    if (!target || typeof window.lumen.revealApp !== 'function') locate.disabled = true;
+
+    const admin = addMenuEntry('以管理员身份运行', async () => {
+      try { await window.lumen.runAsAdmin(item.appId); }
+      catch (err) { showToast(String(err || '无法以管理员身份运行'), 2600, 'error'); }
+    });
+    if (!target || !/\.(exe|bat|cmd)$/i.test(target) || typeof window.lumen.runAsAdmin !== 'function') admin.disabled = true;
+
+    if (target) {
+      addMenuEntry('复制应用路径', async () => {
+        const ok = await copyText(target);
+        showToast(ok ? '已复制应用路径' : '复制失败', 1600, ok ? 'info' : 'error');
+      });
+    }
+    if (scope === 'root' || scope === 'folder') {
+      addMenuSeparator();
+      addMenuEntry(scope === 'root' ? '从主页移除' : '移出文件夹', () => {
+        if (scope === 'root') removeRootApp(index);
+        else removeFolderItem(folderId, index);
+      });
+    }
+    placeContextMenu(ev);
+  }
+
+  function openFolderContextMenu(ev, folder, index) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    closeContextMenu();
+    state.contextMenu = { type: 'folder', id: folder.id };
+    addMenuEntry('打开文件夹', () => openFolder(folder));
+    addMenuEntry('重命名…', () => { openFolder(folder); startRename(); });
+    addMenuSeparator();
+    addMenuEntry('解散文件夹（应用移回主页）', () => { openFolder(folder); deleteCurrentFolder(); });
+    placeContextMenu(ev);
+  }
+
   /* ─────────────── events: search / tiles ─────────────── */
   el.search.addEventListener('input', () => {
     if (state.folderOpenId) closeFolder();
@@ -911,6 +1076,32 @@
     if (item) launch(item, tile);
   });
 
+  el.track.addEventListener('contextmenu', (ev) => {
+    const tile = ev.target.closest('.tile');
+    if (!tile) return;
+    const idx = Number(tile.dataset.index);
+    const item = state.filtered[idx];
+    if (!item) return;
+    if (item.type === 'folder') openFolderContextMenu(ev, item, idx);
+    else openAppContextMenu(ev, item, tile.dataset.scope || 'root', idx, null);
+  });
+  el.folderGrid.addEventListener('contextmenu', (ev) => {
+    const tile = ev.target.closest('.tile');
+    const folder = currentFolder();
+    if (!tile || !folder) return;
+    const idx = Number(tile.dataset.index);
+    const item = folder.items[idx];
+    if (item) openAppContextMenu(ev, item, 'folder', idx, folder.id);
+  });
+  el.contextMenu.addEventListener('contextmenu', (ev) => ev.preventDefault());
+  el.contextMenu.addEventListener('click', (ev) => ev.stopPropagation());
+  window.addEventListener('contextmenu', (ev) => ev.preventDefault());
+  document.addEventListener('pointerdown', (ev) => {
+    if (state.contextMenu && !ev.target.closest('#contextMenu')) closeContextMenu();
+  }, true);
+  window.addEventListener('resize', closeContextMenu);
+
+  el.btnTheme.addEventListener('click', (ev) => { ev.stopPropagation(); closeContextMenu(); cycleThemePref(); });
   el.btnAddApp.addEventListener('click', () => openPicker('root'));
   el.btnNewFolder.addEventListener('click', () => { createFolder(); });
   el.btnAddToFolder.addEventListener('click', () => { if (state.folderOpenId) openPicker(state.folderOpenId); });
@@ -961,7 +1152,9 @@
 
   // Clicking outside the glass panel hides the drawer.
   document.addEventListener('click', (ev) => {
+    if (ev.target.closest('#contextMenu')) return;
     if (!ev.target.closest('.stage')) {
+      closeContextMenu();
       closePicker();
       closeFolder();
       window.lumen.hide();
@@ -988,6 +1181,19 @@
         if (app) choosePicker(app.appId);
       }
       return;
+    }
+    if (state.contextMenu) {
+      if (key === 'Escape') { ev.preventDefault(); closeContextMenu(); return; }
+      if (key === 'ArrowDown' || key === 'ArrowUp') {
+        ev.preventDefault();
+        const items = [...el.contextMenu.querySelectorAll('button:not(:disabled)')];
+        if (items.length) {
+          const at = items.indexOf(document.activeElement);
+          const next = key === 'ArrowDown' ? (at + 1) % items.length : (at <= 0 ? items.length - 1 : at - 1);
+          items[next].focus();
+        }
+        return;
+      }
     }
     if (state.renaming) return;
 
@@ -1066,6 +1272,7 @@
   }
 
   window.lumen.onVisibility((visible) => {
+    closeContextMenu();
     if (visible) {
       closePicker();
       closeFolder();
@@ -1103,6 +1310,26 @@
 
   if (typeof window.lumen.onApps === 'function') window.lumen.onApps((apps) => setApps(apps));
   if (typeof window.lumen.onLayout === 'function') window.lumen.onLayout((layout) => setLayout(layout));
+  if (typeof window.lumen.onTheme === 'function') {
+    window.lumen.onTheme((theme) => {
+      const next = theme === 'dark' ? 'dark' : 'light';
+      if (next !== state.systemTheme) { state.systemTheme = next; applyTheme(); }
+    });
+  }
+
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    if (saved === 'auto' || saved === 'dark' || saved === 'light') state.themePref = saved;
+  } catch (_) {}
+  const mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  if (mq) state.systemTheme = mq.matches ? 'dark' : 'light';
+  if (typeof window.lumen.getSystemTheme === 'function') {
+    window.lumen.getSystemTheme().then((theme) => {
+      state.systemTheme = theme === 'dark' ? 'dark' : 'light';
+      applyTheme();
+    }).catch(() => {});
+  }
+  applyTheme();
 
   if (typeof window.lumen.getSurfaceMode === 'function') {
     window.lumen.getSurfaceMode().then((mode) => {

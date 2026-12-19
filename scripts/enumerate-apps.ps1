@@ -353,14 +353,42 @@ foreach ($dir in @("$env:APPDATA\Microsoft\Windows\Start Menu\Programs", "$env:P
   }
 }
 
+$script:appxExeCache = @{}
+function Resolve-PackagedExe([string]$id) {
+  if ($script:appxExeCache.ContainsKey($id)) { return $script:appxExeCache[$id] }
+  $result = $null
+  try {
+    $family = ($id -split '!', 2)[0]
+    $pkg = Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.PackageFamilyName -eq $family } | Select-Object -First 1
+    if ($pkg -and $pkg.InstallLocation) {
+      $manifestPath = Join-Path $pkg.InstallLocation 'AppxManifest.xml'
+      if (Test-Path -LiteralPath $manifestPath) {
+        [xml]$manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8
+        $entries = @($manifest.Package.Applications.Application)
+        $wantId = ($id -split '!', 2)[1]
+        $entry = $entries | Where-Object { $_.Id -eq $wantId } | Select-Object -First 1
+        if (-not $entry) { $entry = $entries | Select-Object -First 1 }
+        if ($entry -and $entry.Executable) {
+          $cand = Join-Path $pkg.InstallLocation ($entry.Executable -replace '/', '\')
+          if (Test-Path -LiteralPath $cand -PathType Leaf) { $result = $cand }
+        }
+      }
+    }
+  } catch { }
+  $script:appxExeCache[$id] = $result
+  return $result
+}
+
 function Resolve-ExePath([string]$appId, [string]$displayName) {
   if ([string]::IsNullOrWhiteSpace($appId)) { return $null }
   $id = $appId.Trim()
   $low = $id.ToLowerInvariant()
-  if ($id -match '^[A-Za-z]:\\' -and $id -match '\.exe$') {
+  if ($id -match '^[A-Za-z]:\\' -and $id -match '\.(exe|bat|cmd|lnk)$') {
     if (Test-Path -LiteralPath $id -PathType Leaf) { return $id }
     return $null
   }
+  if ($low -eq 'microsoft.windows.explorer') { return (Join-Path $env:WINDIR 'explorer.exe') }
+  if ($id -match '!') { return (Resolve-PackagedExe $id) }
   if ($id -match '^\{(?<guid>[^}]+)\}\\(?<rest>.+)$') {
     $g = $Matches.guid.ToUpperInvariant(); $rest = $Matches.rest
     if ($knownFolders.ContainsKey($g) -and $knownFolders[$g]) {
@@ -492,11 +520,14 @@ foreach ($item in $startApps) {
     }
   }
 
+  $targetPath = $null
+  try { $targetPath = Resolve-ExePath $appId $name } catch { }
   $apps.Add([pscustomobject]@{
     name     = $name
     appId    = $appId
     icon     = $iconRel
     iconFrom = $iconFrom
+    target   = $targetPath
   })
 }
 

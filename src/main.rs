@@ -59,6 +59,8 @@ struct AppRec {
     icon: Option<String>,
     #[serde(default)]
     icon_from: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -114,7 +116,7 @@ fn public_apps(inner: &mut Inner) -> Vec<Value> {
             continue;
         }
         let icon = app.icon.as_deref().and_then(|rel| icon_url(inner, rel));
-        out.push(json!({ "name": app.name, "appId": app.app_id, "icon": icon }));
+        out.push(json!({ "name": app.name, "appId": app.app_id, "icon": icon, "target": app.target }));
     }
     out
 }
@@ -316,6 +318,117 @@ fn launch(app: AppHandle, app_id: String) {
     }
 }
 
+fn app_target(state: &State<'_, AppState>, app_id: &str) -> Option<PathBuf> {
+    let inner = state.inner.lock().ok()?;
+    let app = find_app(&inner.apps, app_id)?;
+    let target = app.target.as_deref()?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(target);
+    if path.exists() { Some(path) } else { None }
+}
+
+// Right-click "open file location": select the real executable (or .bat/.cmd launcher) in Explorer.
+#[tauri::command]
+fn reveal_app(state: State<'_, AppState>, app_id: String) -> Result<(), String> {
+    let path = app_target(&state, &app_id).ok_or_else(|| "没有找到这个应用的本地文件位置".to_string())?;
+    let arg = format!("/select,{}", path.to_string_lossy());
+    Command::new("explorer.exe")
+        .arg(arg)
+        .spawn()
+        .map_err(|e| format!("打开资源管理器失败: {e}"))?;
+    log_line(format!("reveal requested: {}", path.display()));
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn shell_execute_runas(path: &Path) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(hwnd: isize, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
+    }
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let verb = wide("runas");
+    let file = wide(&path.to_string_lossy());
+    let dir = path.parent().map(|p| wide(&p.to_string_lossy()));
+    let result = unsafe {
+        let _ = std::mem::size_of::<c_void>();
+        ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), std::ptr::null(), dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()), 1)
+    };
+    result > 32
+}
+
+#[tauri::command]
+fn run_as_admin(state: State<'_, AppState>, app_id: String) -> Result<(), String> {
+    let path = app_target(&state, &app_id).ok_or_else(|| "这个应用没有可直接以管理员身份运行的程序文件".to_string())?;
+    #[cfg(target_os = "windows")]
+    {
+        if shell_execute_runas(&path) {
+            log_line(format!("runas requested: {}", path.display()));
+            return Ok(());
+        }
+        return Err("未获得管理员授权，或该程序不支持提权运行".to_string());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Err("仅 Windows 支持".to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn system_theme() -> String {
+    use std::ffi::c_void;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(hkey: isize, subkey: *const u16, value: *const u16, flags: u32, rtype: *mut u32, data: *mut c_void, size: *mut u32) -> i32;
+    }
+    let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0".encode_utf16().collect();
+    let name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+    let mut light: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(0x8000_0001u32 as i32 as isize, sub.as_ptr(), name.as_ptr(), 0x10, std::ptr::null_mut(), (&mut light as *mut u32).cast::<c_void>(), &mut size)
+    };
+    if rc == 0 && light == 0 { "dark".to_string() } else { "light".to_string() }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn system_theme() -> String { "light".to_string() }
+
+#[tauri::command]
+fn get_system_theme() -> String { system_theme() }
+
+#[tauri::command]
+fn set_theme(app: AppHandle, theme: String) {
+    if let Some(win) = app.get_webview_window("main") {
+        let t = if theme == "dark" { tauri::Theme::Dark } else { tauri::Theme::Light };
+        let _ = win.set_theme(Some(t));
+        let native = app.state::<AppState>().inner.lock().map(|i| i.native_glass).unwrap_or(false);
+        if native { apply_native_acrylic(&win); }
+    }
+}
+
+static LAST_SYS_THEME: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn spawn_theme_watcher(app: AppHandle) {
+    let slot = LAST_SYS_THEME.get_or_init(|| Mutex::new(system_theme()));
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(750));
+        let cur = system_theme();
+        let changed = match slot.lock() {
+            Ok(mut last) => { if *last != cur { *last = cur.clone(); true } else { false } }
+            Err(_) => false,
+        };
+        if changed {
+            log_line(format!("system theme changed: {cur}"));
+            let _ = app.emit("lp:theme", cur);
+        }
+    });
+}
+
 #[tauri::command]
 fn hide(app: AppHandle) {
     hide_window(&app);
@@ -466,6 +579,16 @@ fn toggle_window(app: &AppHandle) {
 // enables WCA_ACCENT_POLICY blur. We do the same on the raw HWND behind WebView2. Tint is ABGR.
 #[cfg(target_os = "windows")]
 fn apply_native_acrylic(win: &tauri::WebviewWindow) -> bool {
+    // Win11 22H2+: window-vibrancy asks DWM for the real transient Acrylic backdrop
+    // (DWMWA_SYSTEMBACKDROP_TYPE). The older SetWindowCompositionAttribute path below only
+    // produced a flat tinted sheet on this machine, hiding the desktop instead of blurring it.
+    match window_vibrancy::apply_acrylic(win, Some((116, 164, 232, 128))) {
+        Ok(_) => {
+            log_line("acrylic: DWM transient backdrop applied via window-vibrancy");
+            return true;
+        }
+        Err(err) => log_line(format!("acrylic: window-vibrancy failed ({err}); trying legacy SWCA")),
+    }
     use std::ffi::c_void;
     #[repr(C)]
     struct AccentPolicy {
@@ -573,7 +696,7 @@ fn main() {
         }))
         .plugin(shortcut_plugin)
         .manage(state)
-        .invoke_handler(tauri::generate_handler![get_apps, get_layout, get_surface_mode, save_layout, launch, hide, refresh, quit])
+        .invoke_handler(tauri::generate_handler![get_apps, get_layout, get_surface_mode, save_layout, launch, reveal_app, run_as_admin, get_system_theme, set_theme, hide, refresh, quit])
         .setup(move |app| {
             let handle = app.handle().clone();
             let win = app.get_webview_window("main").expect("main window missing");
@@ -652,6 +775,7 @@ fn main() {
             });
 
             spawn_layout_watcher(handle.clone());
+            spawn_theme_watcher(handle.clone());
             spawn_refresh(handle.clone(), false);
 
             if !initial_hidden {

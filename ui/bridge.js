@@ -18,12 +18,17 @@
     getSurfaceMode: () => invoke('get_surface_mode'),
     saveLayout: (layout) => invoke('save_layout', { layout }),
     launch: (appId) => invoke('launch', { appId }),
+    revealApp: (appId) => invoke('reveal_app', { appId }),
+    runAsAdmin: (appId) => invoke('run_as_admin', { appId }),
+    getSystemTheme: () => invoke('get_system_theme'),
+    setTheme: (theme) => invoke('set_theme', { theme }),
     hide: () => invoke('hide'),
     refresh: () => invoke('refresh'),
     quit: () => invoke('quit'),
     onApps: (cb) => listen('lp:apps', (e) => cb(e.payload)),
     onLayout: (cb) => listen('lp:layout', (e) => cb(e.payload)),
     onBackdrop: (cb) => listen('lp:backdrop', (e) => cb(e.payload)),
+    onTheme: (cb) => listen('lp:theme', (e) => cb(e.payload)),
     onVisibility: (cb) => listen('lp:visibility', (e) => cb(e.payload))
   };
 })();
