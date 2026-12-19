@@ -1,0 +1,7 @@
+# Build output
+/target/
+/gen/
+
+# Local handoff / machine-specific notes (not for publication)
+HANDOFF.md
+*.log
