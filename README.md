@@ -1,134 +1,121 @@
+<div align="center">
+
 # Lumen Launchpad
 
-> Windows 10 / 11 的轻量玻璃应用抽屉，使用 Rust + Tauri 2 和系统 WebView2 构建。
+**A real liquid-glass app drawer for Windows 11 — 4.3 MB, native Rust, no Electron.**
 
-Lumen 是一个用全局热键呼出的桌面应用启动器：六套外观主题、应用网格、拼音与首字母搜索、可拖动整理的文件夹，以及右键打开、定位、提权运行等操作。主进程常驻时收起为最小化窗口，任务栏按钮、托盘、热键和单实例唤出都能立即恢复它。
+Refractive glass rendered on the GPU, six hand-tuned themes, an edge dock that summons it in a keystroke.
 
-液态玻璃主题使用 Windows DWM 原生背景模糊。窗口本身缩成居中的面板尺寸，因此只有面板内部透出模糊后的桌面，面板外的桌面保持清晰；其他主题是 WebView 内的不透明深色或浅色界面。早期实验的桌面截图捕获没有启用，应用不抓取或保存桌面画面。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Windows 11](https://img.shields.io/badge/Windows-11-0078D6?logo=windows&logoColor=white)](#)
+[![Rust](https://img.shields.io/badge/Rust-Tauri%202-CE422B?logo=rust&logoColor=white)](#)
+[![Release](https://img.shields.io/github/v/release/Sugarcane233/lumen-launchpad?include_prereleases&sort=semver)](https://github.com/Sugarcane233/lumen-launchpad/releases)
 
-## 功能
+![Lumen Launchpad](docs/screenshots/glass-capture-v0.5.png)
 
-- **常驻抽屉**：默认是普通任务栏应用。点面板外、按 `Esc` 或再次触发全局热键会最小化；任务栏图标、托盘菜单、热键和第二次启动都能恢复。只有托盘菜单的「退出」会结束进程。
-- **六套外观主题**：右上角齿轮打开「外观设置」，可选午夜蓝、液态玻璃（原生实时模糊）、极光、暮霞、霜白、黑金。点击立即应用并记住选择，重启后保留。
-- **简洁界面**：操作由图标、无障碍标签和必要的状态文案承担，不常驻操作提示或说明脚注。
-- **搜索**：支持中文、全拼和首字母，搜索范围覆盖系统枚举出的全部应用。
-- **主页与文件夹**：添加应用、新建和重命名文件夹、解散文件夹、移出应用、拖动排序，以及主页与文件夹之间拖拽归类；同一应用可以固定到多个位置。
-- **应用启动**：优先使用 `Get-StartApps` 枚举的应用与 Shell 高清图标，无高清图标时提取程序资源或使用附带图标。右键可打开、打开所在位置、以管理员身份运行、复制路径或移除。
-- **本地布局**：布局、主题偏好和图标缓存只写入用户目录。布局保存前做结构校验，写入采用原子替换并保留 `.bak`，外部修改会重新载入。
-- **离线运行**：不依赖在线服务；前端资源、拼音库和应用枚举脚本均随程序分发。
+[English](#english) · [简体中文](#简体中文)
 
-## v0.5.0 更新
+</div>
 
-- 重做显示/隐藏生命周期：收起改为最小化并关闭窗口过渡动画，主进程保持运行；此前退出进程后点击任务栏图标无法重新拉起，以及前台没有可点击图标的窗口、再次启动落到后台等问题随之处理。
-- 窗口作为普通任务栏应用显示和恢复，使用 `--hidden` 启动时仍会进入任务栏。增加显式退出命令，托盘「退出」是正常结束进程的入口。
-- 修复恢复时的窗口尺寸和位置：无论是从 `--hidden` 停放态恢复、最小化后按任务栏图标、通过热键/托盘/单实例唤起，还是从一个显示器移到另一个显示器，恢复后都会先重新读取当前显示器并铺满该显示器，避免回到旧分辨率或偏移位置。
-- 修复停放窗口看似可见但 Tauri 仍认为隐藏的状态不同步：恢复时在取消最小化之后无条件同步显示状态，避免 `SW_RESTORE` 后又被内部重建样式隐藏。
-- `Esc` 现在直接收起抽屉，点击面板外使用 `pointerdown` 立即响应；普通主题下窗口铺满显示器，由内部 CSS 绘制圆角和居中布局。
-- 液态玻璃使用 Windows 11 DWM 原生 Transient Acrylic：启用时把原生 HWND 收为居中的 1480×872 面板并设置圆角窗口区域，再通过 `DWMWA_SYSTEMBACKDROP_TYPE=DWMSBT_TRANSIENTWINDOW` 把背景交给系统合成；切到其他主题时清除原生背景并恢复全屏窗口。玻璃的模糊、色调与噪声都由 DWM 绘制，前端不再叠加 CSS `backdrop-filter`，也不再使用旧式 `SetWindowCompositionAttribute` 模糊或隐藏-显示脉冲。启动和恢复时去掉 Tauri 留下的原生标题栏，最小化驻留与恢复不会额外抢占前台。
-- 外观页提供六张可切换的主题卡片，支持方向键、Home / End 选择；主题选择保存在本机。
-- 删去主页、文件夹、选择器和设置页里的提示文案，文件夹弹层扩大并同步适配窄窗口。
-- 移除磁贴原生黑底悬停提示，保留无障碍名称；右键菜单、文件夹预览、主题切换等样式同步更新。
-- 版本升至 `0.5.0`。
+---
 
-## 快速上手
+## English
 
-### 系统要求
+Lumen is a keyboard-first application launchpad that lives at the edge of your screen. Press **Ctrl + Shift + Space** (or hover the dock) and a pane of *actual* liquid glass slides over your wallpaper — apps, folders and search, refracting whatever is behind it.
 
-- Windows 10 / 11 x64，系统已安装 WebView2 Runtime
-- 从源码构建需要 Rust stable（`x86_64-pc-windows-msvc`）、MSVC Build Tools 与 Windows SDK
+Most "glass" launchers fake it with a flat blurred bitmap. Lumen renders **real refraction** on the GPU: a Direct3D 11 + DirectComposition backdrop samples the live screen and bends it through a lens shader, so the glass behaves like glass — edge highlights, frost, tint and saturation you can dial in live.
 
-### 构建
+### Highlights
+
+- 🌊 **True liquid glass** — GPU refraction (D3D11 + DirectComposition + a lens pixel shader), not a static acrylic blur. The pane syncs its dark/light material to the active theme.
+- 🎨 **Six themes** — Midnight, Liquid Glass, Aurora, Dusk, Frost (light) and Noir, each with its own palette and glass mood.
+- 🎚️ **Live glass tuning** — frost, tint, refraction and saturation sliders; drag them and the backdrop re-renders in real time.
+- ⌨️ **Keyboard-first** — global hotkey, instant search, arrow-key navigation, `Esc` to dismiss.
+- 🗂️ **Folders & layout** — group apps into folders, drag to arrange, and your layout is persisted safely to disk.
+- 🪶 **Featherweight** — a single ~4.3 MB portable executable. Native Rust + Tauri 2, no Electron, no runtime to install.
+- 🧲 **Edge dock** — parks off-screen when idle (zero taskbar clutter) and snaps back the instant you call it.
+
+### Gallery
+
+| Home | Dark glass |
+|:---:|:---:|
+| ![Home](docs/screenshots/home.png) | ![Dark glass](docs/screenshots/dark.png) |
+
+| Folders | Theme picker |
+|:---:|:---:|
+| ![Folders](docs/screenshots/folder.png) | ![Theme picker](docs/screenshots/picker.png) |
+
+### Install
+
+**Portable (recommended):** grab `Lumen.exe` from the [latest release](https://github.com/Sugarcane233/lumen-launchpad/releases) and run it. It sits in the tray; press **Ctrl + Shift + Space** to open.
+
+**Build from source** (Windows 11, [Rust](https://rustup.rs/) and the [Tauri 2 prerequisites](https://tauri.app/start/prerequisites/)):
 
 ```powershell
 git clone https://github.com/Sugarcane233/lumen-launchpad.git
 cd lumen-launchpad
 cargo build --release
+# binary at target/release/lumen.exe
 ```
 
-产物是 `target\release\lumen.exe`。可以复制到固定目录，例如 `%LOCALAPPDATA%\Programs\Lumen\Lumen.exe`，再创建快捷方式并指定 `icons\icon.ico`。
+The glass engine ([`rf-glass`](vendor/rf-glass), from the RustyFiles project, MIT) and a patched [`tao`](vendor/tao) are vendored, so a fresh clone builds offline with no extra setup.
 
-### 启动参数
+### Usage
 
-| 参数 | 说明 |
+| Action | How |
 |---|---|
-| 无参数 | 启动并显示；若已有实例则唤醒并显示它，不切换成隐藏 |
-| `--hidden` | 静默最小化启动，保留任务栏按钮，等待热键或点击恢复 |
-| `--show` | 显示并聚焦已有实例（等同无参数唤醒） |
-| `--toggle` | 在显示与最小化之间切换 |
+| Open / close | **Ctrl + Shift + Space** (fallback **Ctrl + Alt + Space**), tray icon, or hover the edge dock |
+| Search | just start typing |
+| Navigate | arrow keys, `Enter` to launch |
+| Dismiss | `Esc` or click outside |
+| Tune the glass | settings → frost / tint / refraction / saturation sliders |
 
-### 操作
+### How the glass works
 
-| 操作 | 说明 |
-|---|---|
-| `Ctrl + Shift + Space` | 呼出或收起抽屉；被占用时尝试 `Ctrl + Alt + Space` |
-| 输入文字 | 搜索全部应用（中文、全拼、首字母） |
-| `↑ ↓ ← →` / `Enter` | 键盘选择并启动 |
-| `Esc` | 立即收起抽屉 |
-| 点击面板外 | 立即收起抽屉 |
-| 齿轮按钮 / 主题卡片 | 打开外观设置，在六套主题中选择并记住 |
-| 底部工具条 | 「添加应用」「新建文件夹」；拖动图标排序 |
-| 文件夹标题 | 双击重命名；`×` 移出应用；垃圾桶按钮解散文件夹 |
-| 右键磁贴或文件夹 | 打开、打开所在位置、管理员运行、复制路径、移除等 |
-| 托盘 / 任务栏图标 | 恢复或收起；托盘菜单可重新扫描应用或退出 |
+Lumen embeds the **HyperGlass** engine (`rf-glass`): a capture pass grabs the screen region behind the window, a lens shader refracts it through a signed-distance-field pane, and DirectComposition composites it *under* the WebView. The result is genuine refraction with frost and tint — and because the engine exposes a live `set_dark`, switching themes flips the whole pane between smoked-dark and bright-light glass without a restart.
 
-首次运行会在 `%APPDATA%\LumenLaunchpad\` 下生成：
+### Credits
 
-```text
-apps.json          应用与图标索引
-icons\             256×256 透明 PNG 图标缓存
-layout.json        主页布局（可编辑并自动重载）
-enumerate-apps.ps1 应用枚举脚本副本
-```
+- Glass engine: [`rf-glass`](vendor/rf-glass) from the **RustyFiles** project (MIT).
+- Built with [Tauri 2](https://tauri.app/) and [Rust](https://www.rust-lang.org/).
 
-没有 `layout.json` 时从空主页开始，通过界面里的「添加应用」「新建文件夹」搭建布局。
+### License
 
-## 项目结构
+[MIT](LICENSE) © 2026 Sugarcane233
 
-```text
-lumen-rs/
-├─ src/main.rs                 窗口生命周期、托盘、热键、单实例、布局与应用命令
-├─ ui/
-│  ├─ index.html               抽屉结构
-│  ├─ styles.css               基础布局、组件与动效
-│  ├─ themes.css               六套外观主题与原生液态玻璃样式
-│  ├─ app.js                   搜索、网格、文件夹、拖拽、菜单与主题
-│  ├─ bridge.js                window.lumen 与 Tauri 调用/事件桥
-│  └─ vendor/pinyin-pro.js     拼音库（MIT）
-├─ scripts/enumerate-apps.ps1  应用与图标枚举
-├─ capabilities/               Tauri v2 权限声明
-├─ icons/                      应用和托盘图标
-├─ tauri.conf.json             窗口与打包配置
-└─ Cargo.toml
-```
+---
 
-布局保存在 `%APPDATA%\LumenLaunchpad\layout.json`，包含版本、可选的全应用开关和有序条目列表。条目可以是应用或文件夹，应用记录名称、启动标识与图标路径；图标由 Rust 侧按索引重新绑定。
+## 简体中文
 
-## 开发与排查
+Lumen 是一个住在屏幕边缘的键盘优先应用抽屉。按下 **Ctrl + Shift + Space**（或把鼠标移到边缘 dock），一整块*真正*的液态玻璃就滑过你的壁纸——应用、文件夹、搜索，把背后的画面真实地折射出来。
+
+大多数「玻璃」启动器是用一张模糊贴图糊弄的。Lumen 在 GPU 上渲染**真实折射**：Direct3D 11 + DirectComposition 背景层实时采样屏幕，透过透镜 shader 把画面弯折，所以玻璃表现得像玻璃——边缘高光、磨砂、染色、饱和度都能实时调。
+
+### 亮点
+
+- 🌊 **真液态玻璃**——GPU 折射（D3D11 + DirectComposition + 透镜像素 shader），不是静态亚克力模糊；玻璃底色随主题明暗自动同步。
+- 🎨 **六套主题**——午夜蓝、液态玻璃、极光、暮霞、霜白（浅色）、黑金。
+- 🎚️ **实时调玻璃**——磨砂 / 染色 / 折射 / 饱和度滑条，拖动即重渲染。
+- ⌨️ **键盘优先**——全局热键、即输即搜、方向键导航、`Esc` 收起。
+- 🗂️ **文件夹与布局**——应用分组、拖拽排列，布局安全落盘。
+- 🪶 **极轻**——单个约 4.3 MB 便携 exe，原生 Rust + Tauri 2，无 Electron、无需运行时。
+- 🧲 **边缘 dock**——空闲时停到屏幕外（任务栏零占位），一唤即回。
+
+### 安装
+
+**便携版（推荐）**：从 [最新 Release](https://github.com/Sugarcane233/lumen-launchpad/releases) 下载 `Lumen.exe` 直接运行，托盘常驻，按 **Ctrl + Shift + Space** 唤出。
+
+**从源码构建**（Windows 11，装好 [Rust](https://rustup.rs/) 与 [Tauri 2 依赖](https://tauri.app/start/prerequisites/)）：
 
 ```powershell
-cargo check
+git clone https://github.com/Sugarcane233/lumen-launchpad.git
+cd lumen-launchpad
 cargo build --release
+# 产物在 target/release/lumen.exe
 ```
 
-运行日志位于 `%TEMP%\lumen-rs.log`，记录热键注册、显示/隐藏与恢复原因、焦点补偿以及应用枚举结果。
+玻璃引擎 [`rf-glass`](vendor/rf-glass)（来自 RustyFiles 项目，MIT）和补丁版 [`tao`](vendor/tao) 已随仓库 vendored，clone 下来即可离线构建。
 
-可在开发时用 WebView2 远程调试检查前端：
+### 许可
 
-```powershell
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9229 --remote-allow-origins=*'
-# 启动应用后，用任意 CDP 客户端连接 9229 端口
-```
-
-修改窗口行为后建议至少手动检查：首次启动、`--hidden` 后通过任务栏图标恢复、`Esc` 收起再恢复、点击面板外收起、全局热键恢复、托盘恢复与退出、多显示器或分辨率变化后恢复，以及运行中的重复启动。
-
-## 已知边界
-
-- 仅支持 Windows；图标与主题读取、管理员启动和窗口行为依赖 Windows API。
-- 应用枚举依赖 Windows PowerShell 5.1 的 `Get-StartApps`。个别特殊协议或未出现在开始菜单中的启动器可能无法枚举。
-- 普通主题恢复后按当前主显示器铺满；液态玻璃恢复为居中的 1480×872（显示尺寸不足时按比例缩小）面板。混合 DPI 多屏下的精确缩放仍以 Windows 与 WebView2 的实际表现为准。
-- 液态玻璃依赖 Windows 11（22H2 及以上）的 DWM Transient Acrylic 系统背景；模糊半径、色调与噪声由系统决定，没有折射、色散或桌面帧捕获。其他主题是 WebView 内渲染的不透明渐变界面。
-- 没有图形化安装包；自启与快捷方式需要自行创建。这是个人自用工具，不提供商业支持。
-
-## 许可证
-
-[MIT](LICENSE)。内嵌的 [pinyin-pro](https://github.com/zh-lx/pinyin-pro) 同样以 MIT 许可发布，其许可证见 `ui/vendor/pinyin-pro.LICENSE`。
+[MIT](LICENSE) © 2026 Sugarcane233
