@@ -198,12 +198,6 @@
         const active = Boolean(ok) && enabled;
         html.classList.toggle('native-liquid', active);
         html.dataset.surface = active ? 'native-liquid' : 'css';
-        if (active && typeof window.lumen.refreshGlassFrame === 'function') {
-          try {
-            const settled = window.lumen.refreshGlassFrame();
-            if (settled && typeof settled.catch === 'function') settled.catch(() => {});
-          } catch (_) {}
-        }
       }).catch(() => {
         if (seq !== liquidSurfaceSeq) return;
         html.classList.remove('native-liquid');

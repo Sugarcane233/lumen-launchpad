@@ -1080,10 +1080,11 @@ html[data-theme-preset="glass"] .stage::after {
   }
 }
 
-/* ───────────── real desktop glass ─────────────
-   Applied only while the Rust side has clipped the HWND to .stage and enabled DWM blur.
-   Do not fake the desktop here: all full-window scenery is removed so the real desktop
-   shows through the DWM blur, with only a thin translucent tint and specular rim on top. */
+/* ───────────── native Windows 11 Acrylic ─────────────
+   Rust clips the HWND to the rounded panel and requests DWM's Transient Acrylic
+   backdrop (DWMWA_SYSTEMBACKDROP_TYPE). The OS renders blur, tint, noise and
+   composition. CSS supplies only a light foreground veil and the glass rim; no
+   element in this state runs a backdrop-filter of its own. */
 html.theme-custom.native-liquid #backdrop,
 html.theme-custom.native-liquid .wash,
 html.theme-custom.native-liquid .grain,
@@ -1092,6 +1093,11 @@ html.theme-custom.native-liquid .stage-glass-bg {
   background: none !important;
   opacity: 0 !important;
 }
+html.theme-custom.native-liquid .stage,
+html.theme-custom.native-liquid .stage * {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
 html.theme-custom.native-liquid .stage {
   /* The HWND itself is already the panel: fill it and keep the CSS radius in sync
      with the GDI region (38px). */
@@ -1099,13 +1105,13 @@ html.theme-custom.native-liquid .stage {
   height: 100vh;
   border-radius: 38px;
   background: linear-gradient(154deg,
-    rgba(255, 255, 255, 0.20) 0%,
-    rgba(236, 246, 255, 0.075) 30%,
-    rgba(213, 233, 255, 0.045) 63%,
-    rgba(255, 255, 255, 0.14) 100%);
-  border-color: rgba(255, 255, 255, 0.46);
+    rgba(255, 255, 255, 0.10) 0%,
+    rgba(236, 246, 255, 0.025) 30%,
+    rgba(213, 233, 255, 0.015) 63%,
+    rgba(255, 255, 255, 0.07) 100%);
+  border-color: rgba(255, 255, 255, 0.54);
   box-shadow:
-    inset 0 2px 0 rgba(255, 255, 255, 0.62),
+    inset 0 2px 0 rgba(255, 255, 255, 0.68),
     inset 1px 0 0 rgba(255, 255, 255, 0.20),
     inset 0 -1.5px 0 rgba(255, 255, 255, 0.17);
   -webkit-backdrop-filter: none !important;

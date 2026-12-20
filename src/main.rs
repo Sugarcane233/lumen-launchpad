@@ -137,7 +137,6 @@ struct Inner {
     layout_raw: Value,
     last_seen_layout: String,
     native_glass: bool,
-    glass_frame_due: bool,
 }
 
 struct AppState {
@@ -334,90 +333,35 @@ fn set_glass_surface(enabled: bool, app: AppHandle, state: State<'_, AppState>) 
     #[cfg(target_os = "windows")]
     {
         if enabled {
-            let was_native = state.inner.lock().map(|inner| inner.native_glass).unwrap_or(false);
-            // DWM blur follows the full HWND bounds, not a window region. Shrink the HWND
-            // to the rounded panel first; the surrounding desktop then stays sharp and
-            // receives clicks natively.
+            // The HWND itself is the panel: DWM's Acrylic backdrop and a GDI region both
+            // follow its bounds. Keep the surrounding desktop sharp and clickable.
             fit_window_to_preset(&win, true);
             apply_liquid_region(&win, true);
-            let ok = set_native_blur(&win, true);
-            // DWM can paint the cached caption again when the accent policy switches on.
-            // Run after the blur/region calls so no native white strip covers the glass.
             strip_native_caption(&win);
+            let ok = set_native_backdrop(&win, true);
             if ok {
                 if let Ok(mut inner) = state.inner.lock() {
                     inner.native_glass = true;
-                    // Enabling the accent on an already visible HWND can expose a cached
-                    // DWM caption. The page asks for one HWND pulse after its transparent
-                    // surface is live; ordinary hidden startup never takes this path.
-                    inner.glass_frame_due = !was_native && panel_on_screen(&win);
                 }
             } else {
-                set_native_blur(&win, false);
+                set_native_backdrop(&win, false);
                 apply_liquid_region(&win, false);
                 fit_window_to_preset(&win, false);
             }
             return ok;
         }
-        set_native_blur(&win, false);
+        set_native_backdrop(&win, false);
         apply_liquid_region(&win, false);
         fit_window_to_preset(&win, false);
         strip_native_caption(&win);
         if let Ok(mut inner) = state.inner.lock() {
             inner.native_glass = false;
-            inner.glass_frame_due = false;
         }
         return true;
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (enabled, win, state);
-        false
-    }
-}
-
-// Switching the accent on a visible HWND leaves DWM's old non-client frame cached
-// until the window is hidden and shown again. Style, region and redraw calls alone
-// do not evict it. Consume the pulse once, only after the transparent stylesheet is
-// live; hidden startup and ordinary minimize/restore never pulse or take focus.
-#[cfg(target_os = "windows")]
-fn pulse_visible_frame(win: &tauri::WebviewWindow) -> bool {
-    #[link(name = "user32")]
-    extern "system" {
-        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
-    }
-    const SW_HIDE: i32 = 0;
-    const SW_SHOW: i32 = 5;
-    if !panel_on_screen(win) {
-        return false;
-    }
-    let Ok(h) = win.hwnd() else { return false };
-    unsafe { ShowWindow(h.0 as isize, SW_HIDE); }
-    std::thread::sleep(std::time::Duration::from_millis(64));
-    unsafe { ShowWindow(h.0 as isize, SW_SHOW); }
-    let _ = win.set_always_on_top(true);
-    force_foreground(win);
-    let _ = win.set_focus();
-    log_line("native-blur: visible frame pulsed");
-    true
-}
-
-#[tauri::command]
-fn refresh_glass_frame(app: AppHandle, state: State<'_, AppState>) -> bool {
-    let due = state.inner.lock().map(|mut inner| std::mem::replace(&mut inner.glass_frame_due, false)).unwrap_or(false);
-    if !due {
-        return false;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(win) = app.get_webview_window("main") {
-            return pulse_visible_frame(&win);
-        }
-        false
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = app;
         false
     }
 }
@@ -826,8 +770,8 @@ fn mark_panel_shown(app: &AppHandle, win: &tauri::WebviewWindow, reason: &str) {
     #[cfg(target_os = "windows")]
     if liquid {
         apply_liquid_region(win, true);
-        if !set_native_blur(win, true) {
-            log_line("native-blur: re-apply after restore failed");
+        if !set_native_backdrop(win, true) {
+            log_line("native-backdrop: re-apply after restore failed");
         }
         strip_native_caption(win);
     }
@@ -963,77 +907,31 @@ fn force_foreground(win: &tauri::WebviewWindow) {
     }
 }
 
-// ── Zero-tint real-time GPU DWM blur (liquid-glass preset only) ────────────────
-// Uses ACCENT_ENABLE_BLURBEHIND (state = 3) with gradient_color = 0x00000000 (ZERO tint)
-// instead of Acrylic (state = 4 / DWMSBT_TRANSIENTWINDOW, which adds heavy OS tinting).
-// Result: 100% GPU real-time blur at full monitor refresh rate, 0% CPU, 0 ms DWM stall.
+// ── Native Windows 11 Acrylic (liquid-glass preset only) ──────────────────────
+// window-vibrancy 0.8 uses DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE,
+// DWMSBT_TRANSIENTWINDOW) on 22H2+. DWM owns the blur, tint, noise and composition;
+// no SetWindowCompositionAttribute accent and no CSS backdrop-filter are involved.
 #[cfg(target_os = "windows")]
-fn set_native_blur(win: &tauri::WebviewWindow, enabled: bool) -> bool {
-    use std::ffi::c_void;
-    #[repr(C)]
-    struct AccentPolicy {
-        accent_state: u32,
-        accent_flags: u32,
-        gradient_color: u32,
-        animation_id: u32,
-    }
-    #[repr(C)]
-    struct CompositionData {
-        attribute: u32,
-        data: *mut c_void,
-        size: u32,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LoadLibraryW(name: *const u16) -> *mut c_void;
-        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
-    }
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const c_void, size: u32) -> i32;
-    }
-    let hwnd = match win.hwnd() {
-        Ok(h) => h.0 as isize,
-        Err(err) => {
-            log_line(format!("native-blur: no hwnd: {err}"));
-            return false;
-        }
+fn set_native_backdrop(win: &tauri::WebviewWindow, enabled: bool) -> bool {
+    let result = if enabled {
+        window_vibrancy::apply_acrylic(win, Some((116, 164, 232, 128)))
+    } else {
+        window_vibrancy::clear_acrylic(win)
     };
-    unsafe {
-        // The rounded region is drawn by gdi32; keep DWM from adding a second corner
-        // treatment. Reset the hint when returning to the rectangular CSS themes.
-        // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_DONOTROUND = 1, DWMWCP_DEFAULT = 0.
-        let round: u32 = if enabled { 1 } else { 0 };
-        let _ = DwmSetWindowAttribute(hwnd, 33, (&round as *const u32).cast::<c_void>(), 4);
-
-        let wide: Vec<u16> = "user32.dll\0".encode_utf16().collect();
-        let lib = LoadLibraryW(wide.as_ptr());
-        if lib.is_null() {
-            log_line("native-blur: LoadLibraryW(user32.dll) failed");
-            return false;
+    match result {
+        Ok(()) => {
+            log_line(format!("native-backdrop: {}", if enabled { "DWM Transient Acrylic (DWMWA_SYSTEMBACKDROP_TYPE=DWMSBT_TRANSIENTWINDOW)" } else { "cleared" }));
+            true
         }
-        let proc = GetProcAddress(lib, b"SetWindowCompositionAttribute\0".as_ptr());
-        if proc.is_null() {
-            log_line("native-blur: SetWindowCompositionAttribute not found");
-            return false;
+        Err(err) => {
+            log_line(format!("native-backdrop: {} failed: {err}", if enabled { "apply acrylic" } else { "clear acrylic" }));
+            false
         }
-        let setter: unsafe extern "system" fn(isize, *mut CompositionData) -> i32 = std::mem::transmute(proc);
-        // ACCENT_ENABLE_BLURBEHIND = 3, zero tint (0x00000000) -> crystal-clear real-time blur.
-        // ACCENT_DISABLED = 0 restores a fully opaque WebView surface for CSS themes.
-        let mut policy = AccentPolicy { accent_state: if enabled { 3 } else { 0 }, accent_flags: 0, gradient_color: 0x0000_0000, animation_id: 0 };
-        let mut data = CompositionData {
-            attribute: 19, // WCA_ACCENT_POLICY
-            data: (&mut policy as *mut AccentPolicy).cast::<c_void>(),
-            size: std::mem::size_of::<AccentPolicy>() as u32,
-        };
-        let ok = setter(hwnd, &mut data);
-        log_line(format!("native-blur: {} -> {ok}", if enabled { "SWCA BLURBEHIND(zero-tint)" } else { "disabled" }));
-        ok != 0
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn set_native_blur(_win: &tauri::WebviewWindow, _enabled: bool) -> bool { false }
+fn set_native_backdrop(_win: &tauri::WebviewWindow, _enabled: bool) -> bool { false }
 
 #[cfg(target_os = "windows")]
 fn apply_liquid_region(win: &tauri::WebviewWindow, enabled: bool) {
@@ -1120,7 +1018,6 @@ fn main() {
             layout_raw: json!({ "version": 1, "showAllApps": false, "items": [] }),
             last_seen_layout: String::new(),
             native_glass: false,
-            glass_frame_due: false,
         }),
         refreshing: AtomicBool::new(false),
     };
@@ -1149,7 +1046,7 @@ fn main() {
         }))
         .plugin(shortcut_plugin)
         .manage(state)
-        .invoke_handler(tauri::generate_handler![get_apps, get_layout, get_surface_mode, set_glass_surface, refresh_glass_frame, save_layout, launch, reveal_app, run_as_admin, get_system_theme, set_theme, hide, refresh, quit])
+        .invoke_handler(tauri::generate_handler![get_apps, get_layout, get_surface_mode, set_glass_surface, save_layout, launch, reveal_app, run_as_admin, get_system_theme, set_theme, hide, refresh, quit])
         .setup(move |app| {
             let handle = app.handle().clone();
             let win = app.get_webview_window("main").expect("main window missing");
