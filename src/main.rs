@@ -137,6 +137,7 @@ struct Inner {
     layout_raw: Value,
     last_seen_layout: String,
     native_glass: bool,
+    glass_frame_due: bool,
 }
 
 struct AppState {
@@ -322,8 +323,102 @@ fn get_layout(state: State<'_, AppState>) -> Value {
 #[tauri::command]
 fn get_surface_mode(state: State<'_, AppState>) -> String {
     match state.inner.lock() {
-        Ok(inner) if inner.native_glass => "native-blur".into(),
+        Ok(inner) if inner.native_glass => "native-liquid".into(),
         _ => "css".into(),
+    }
+}
+
+#[tauri::command]
+fn set_glass_surface(enabled: bool, app: AppHandle, state: State<'_, AppState>) -> bool {
+    let Some(win) = app.get_webview_window("main") else { return false };
+    #[cfg(target_os = "windows")]
+    {
+        if enabled {
+            let was_native = state.inner.lock().map(|inner| inner.native_glass).unwrap_or(false);
+            // DWM blur follows the full HWND bounds, not a window region. Shrink the HWND
+            // to the rounded panel first; the surrounding desktop then stays sharp and
+            // receives clicks natively.
+            fit_window_to_preset(&win, true);
+            apply_liquid_region(&win, true);
+            let ok = set_native_blur(&win, true);
+            // DWM can paint the cached caption again when the accent policy switches on.
+            // Run after the blur/region calls so no native white strip covers the glass.
+            strip_native_caption(&win);
+            if ok {
+                if let Ok(mut inner) = state.inner.lock() {
+                    inner.native_glass = true;
+                    // Enabling the accent on an already visible HWND can expose a cached
+                    // DWM caption. The page asks for one HWND pulse after its transparent
+                    // surface is live; ordinary hidden startup never takes this path.
+                    inner.glass_frame_due = !was_native && panel_on_screen(&win);
+                }
+            } else {
+                set_native_blur(&win, false);
+                apply_liquid_region(&win, false);
+                fit_window_to_preset(&win, false);
+            }
+            return ok;
+        }
+        set_native_blur(&win, false);
+        apply_liquid_region(&win, false);
+        fit_window_to_preset(&win, false);
+        strip_native_caption(&win);
+        if let Ok(mut inner) = state.inner.lock() {
+            inner.native_glass = false;
+            inner.glass_frame_due = false;
+        }
+        return true;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (enabled, win, state);
+        false
+    }
+}
+
+// Switching the accent on a visible HWND leaves DWM's old non-client frame cached
+// until the window is hidden and shown again. Style, region and redraw calls alone
+// do not evict it. Consume the pulse once, only after the transparent stylesheet is
+// live; hidden startup and ordinary minimize/restore never pulse or take focus.
+#[cfg(target_os = "windows")]
+fn pulse_visible_frame(win: &tauri::WebviewWindow) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    }
+    const SW_HIDE: i32 = 0;
+    const SW_SHOW: i32 = 5;
+    if !panel_on_screen(win) {
+        return false;
+    }
+    let Ok(h) = win.hwnd() else { return false };
+    unsafe { ShowWindow(h.0 as isize, SW_HIDE); }
+    std::thread::sleep(std::time::Duration::from_millis(64));
+    unsafe { ShowWindow(h.0 as isize, SW_SHOW); }
+    let _ = win.set_always_on_top(true);
+    force_foreground(win);
+    let _ = win.set_focus();
+    log_line("native-blur: visible frame pulsed");
+    true
+}
+
+#[tauri::command]
+fn refresh_glass_frame(app: AppHandle, state: State<'_, AppState>) -> bool {
+    let due = state.inner.lock().map(|mut inner| std::mem::replace(&mut inner.glass_frame_due, false)).unwrap_or(false);
+    if !due {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(win) = app.get_webview_window("main") {
+            return pulse_visible_frame(&win);
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        false
     }
 }
 
@@ -678,10 +773,64 @@ fn mark_tool_window(win: &tauri::WebviewWindow) {
     }
 }
 
+// Tauri keeps the caption bits in GWL_STYLE and relies on the default accent policy to
+// hide the non-client frame. Once WCA_ACCENT_POLICY is enabled for liquid glass, DWM
+// starts painting that frame again: a native title bar appears over the rounded panel.
+// Remove the caption family explicitly; the taskbar identity uses GWL_EXSTYLE and is
+// intentionally left to mark_tool_window.
+#[cfg(target_os = "windows")]
+fn strip_native_caption(win: &tauri::WebviewWindow) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+        fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+    const GWL_STYLE: i32 = -16;
+    // WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+    const NATIVE_FRAME_BITS: isize = 0x00CF_0000;
+    // SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+    const FLAGS: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020;
+    let Ok(h) = win.hwnd() else { return };
+    let hwnd = h.0 as isize;
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let bare = style & !NATIVE_FRAME_BITS;
+        if bare != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, bare);
+        }
+        // Always force a non-client recalculation. Even with the style bits already
+        // clear, DWM may still present the caption cached from before the accent mode
+        // was enabled (visible during a cold start until the first restore).
+        SetWindowPos(hwnd, 0, 0, 0, 0, 0, FLAGS);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn strip_native_caption(_win: &tauri::WebviewWindow) {}
+
 /// Finishes showing the drawer: always-on-top, foreground, show timestamp, and (only on the
 /// hidden -> shown edge) the `lp:visibility` notification and log line.
 fn mark_panel_shown(app: &AppHandle, win: &tauri::WebviewWindow, reason: &str) {
     let gen = SHOW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let newly_shown = !PANEL_SHOWN.swap(true, Ordering::SeqCst);
+    let liquid = app.state::<AppState>().inner.lock().map(|inner| inner.native_glass).unwrap_or(false);
+    strip_native_caption(win);
+    // Reconcile geometry on every show edge, not only in show_window(): a shell
+    // SW_RESTORE (taskbar/dock click) restores the HWND without calling show_window.
+    // Without this the parked 160x28 inner size leaks through as a 1920x1080 HWND:
+    // CSS presets still look full-screen, but native liquid loses both panel bounds
+    // and its rounded blur region. Set PANEL_SHOWN first so resize events triggered
+    // by this reconciliation are not treated as a second restore.
+    fit_window_to_preset(win, liquid);
+    #[cfg(target_os = "windows")]
+    if liquid {
+        apply_liquid_region(win, true);
+        if !set_native_blur(win, true) {
+            log_line("native-blur: re-apply after restore failed");
+        }
+        strip_native_caption(win);
+    }
     let _ = win.set_always_on_top(true);
     #[cfg(target_os = "windows")]
     force_foreground(win);
@@ -690,7 +839,7 @@ fn mark_panel_shown(app: &AppHandle, win: &tauri::WebviewWindow, reason: &str) {
             *t = Some(Instant::now());
         }
     }
-    if !PANEL_SHOWN.swap(true, Ordering::SeqCst) {
+    if newly_shown {
         let _ = app.emit("lp:visibility", true);
         log_line(format!("window shown ({reason})"));
     }
@@ -716,7 +865,6 @@ fn show_window(app: &AppHandle) {
     let Some(win) = app.get_webview_window("main") else { return };
     if QUITTING.load(Ordering::SeqCst) { return; }
     let on_screen = panel_on_screen(&win);
-    let visible = win.is_visible().unwrap_or(false);
     let minimized = win.is_minimized().unwrap_or(false);
     #[cfg(target_os = "windows")]
     disable_window_transitions(&win, true);
@@ -731,23 +879,10 @@ fn show_window(app: &AppHandle) {
     // clears WS_VISIBLE right after SW_RESTORE. An unconditional show() updates that
     // flag and issues SW_SHOW after the restore, even when Win32 already looks visible.
     let _ = win.show();
-    if !visible || minimized {
-        // Resize only after restoring: touching the HWND geometry while it is still
-        // parked can clear the visible state and leave the drawer minimized.
-        let monitor = win.current_monitor().ok().flatten().or_else(|| win.primary_monitor().ok().flatten());
-        if let Some(monitor) = monitor {
-            let pos = monitor.position();
-            let size = monitor.size();
-            // The drawer is a CSS-composited full-monitor surface: #backdrop paints the
-            // gradient around the floating .stage, which sizes itself to 1480x872 and
-            // centers in the viewport. Fit on both first show and every restore so a
-            // parked window never comes back at a stale monitor's size or offset.
-            let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
-            let _ = win.set_size(PhysicalSize::new(size.width, size.height));
-        }
-    }
     let _ = win.set_always_on_top(true);
     let _ = win.set_focus();
+    // mark_panel_shown reconciles the preset geometry and re-applies native liquid
+    // only after the HWND is restored and visible.
     mark_panel_shown(app, &win, if on_screen { "focus" } else { "show" });
     #[cfg(target_os = "windows")]
     mark_tool_window(&win);
@@ -828,13 +963,12 @@ fn force_foreground(win: &tauri::WebviewWindow) {
     }
 }
 
-// ── Zero-tint real-time GPU DWM blur ────────────────────────────────────────────
+// ── Zero-tint real-time GPU DWM blur (liquid-glass preset only) ────────────────
 // Uses ACCENT_ENABLE_BLURBEHIND (state = 3) with gradient_color = 0x00000000 (ZERO tint)
 // instead of Acrylic (state = 4 / DWMSBT_TRANSIENTWINDOW, which adds heavy OS tinting).
 // Result: 100% GPU real-time blur at full monitor refresh rate, 0% CPU, 0 ms DWM stall.
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
-fn apply_native_blur(win: &tauri::WebviewWindow) -> bool {
+fn set_native_blur(win: &tauri::WebviewWindow, enabled: bool) -> bool {
     use std::ffi::c_void;
     #[repr(C)]
     struct AccentPolicy {
@@ -866,9 +1000,10 @@ fn apply_native_blur(win: &tauri::WebviewWindow) -> bool {
         }
     };
     unsafe {
-        // Win11 native anti-aliased rounded corners + hardware drop shadow.
-        // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2.
-        let round: u32 = 2;
+        // The rounded region is drawn by gdi32; keep DWM from adding a second corner
+        // treatment. Reset the hint when returning to the rectangular CSS themes.
+        // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_DONOTROUND = 1, DWMWCP_DEFAULT = 0.
+        let round: u32 = if enabled { 1 } else { 0 };
         let _ = DwmSetWindowAttribute(hwnd, 33, (&round as *const u32).cast::<c_void>(), 4);
 
         let wide: Vec<u16> = "user32.dll\0".encode_utf16().collect();
@@ -884,20 +1019,90 @@ fn apply_native_blur(win: &tauri::WebviewWindow) -> bool {
         }
         let setter: unsafe extern "system" fn(isize, *mut CompositionData) -> i32 = std::mem::transmute(proc);
         // ACCENT_ENABLE_BLURBEHIND = 3, zero tint (0x00000000) -> crystal-clear real-time blur.
-        let mut policy = AccentPolicy { accent_state: 3, accent_flags: 0, gradient_color: 0x0000_0000, animation_id: 0 };
+        // ACCENT_DISABLED = 0 restores a fully opaque WebView surface for CSS themes.
+        let mut policy = AccentPolicy { accent_state: if enabled { 3 } else { 0 }, accent_flags: 0, gradient_color: 0x0000_0000, animation_id: 0 };
         let mut data = CompositionData {
             attribute: 19, // WCA_ACCENT_POLICY
             data: (&mut policy as *mut AccentPolicy).cast::<c_void>(),
             size: std::mem::size_of::<AccentPolicy>() as u32,
         };
         let ok = setter(hwnd, &mut data);
-        log_line(format!("native-blur: SWCA BLURBEHIND(zero-tint) -> {ok}"));
+        log_line(format!("native-blur: {} -> {ok}", if enabled { "SWCA BLURBEHIND(zero-tint)" } else { "disabled" }));
         ok != 0
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn apply_native_blur(_win: &tauri::WebviewWindow) -> bool { false }
+fn set_native_blur(_win: &tauri::WebviewWindow, _enabled: bool) -> bool { false }
+
+#[cfg(target_os = "windows")]
+fn apply_liquid_region(win: &tauri::WebviewWindow, enabled: bool) {
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRoundRectRgn(left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> isize;
+        fn DeleteObject(obj: isize) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowRgn(hwnd: isize, hrgn: isize, redraw: i32) -> i32;
+    }
+    let Ok(h) = win.hwnd() else { return };
+    let hwnd = h.0 as isize;
+    if !enabled {
+        unsafe { SetWindowRgn(hwnd, 0, 1); }
+        log_line("liquid-region: cleared");
+        return;
+    }
+    let (Ok(size), Ok(scale)) = (win.inner_size(), win.scale_factor()) else { return };
+    if size.width == 0 || size.height == 0 { return; }
+    // The HWND itself is the panel in native-liquid mode. Round its local client edges;
+    // radius 38 CSS px is a 76 px ellipse diameter. Include the bottom/right client edge.
+    let ellipse = (76.0 * scale).round() as i32;
+    let right = size.width as i32;
+    let bottom = size.height as i32;
+    unsafe {
+        let rgn = CreateRoundRectRgn(0, 0, right + 1, bottom + 1, ellipse, ellipse);
+        if rgn == 0 {
+            log_line("liquid-region: CreateRoundRectRgn failed");
+            return;
+        }
+        if SetWindowRgn(hwnd, rgn, 1) == 0 {
+            log_line("liquid-region: SetWindowRgn failed");
+            DeleteObject(rgn);
+        } else {
+            log_line(format!("liquid-region: HWND {right}x{bottom} radius={ellipse}"));
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_liquid_region(_win: &tauri::WebviewWindow, _enabled: bool) {}
+
+#[cfg(target_os = "windows")]
+fn fit_window_to_preset(win: &tauri::WebviewWindow, liquid: bool) {
+    let Some(monitor) = win.current_monitor().ok().flatten().or_else(|| win.primary_monitor().ok().flatten()) else { return };
+    let pos = monitor.position();
+    let mon = monitor.size();
+    if !liquid {
+        let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
+        let _ = win.set_size(PhysicalSize::new(mon.width, mon.height));
+        return;
+    }
+    let Ok(scale) = win.scale_factor() else { return };
+    let scale = scale.max(0.5);
+    let css_w = mon.width as f64 / scale;
+    let css_h = mon.height as f64 / scale;
+    let panel_w = (1480.0_f64.min(css_w * 0.93) * scale).round().max(320.0) as i32;
+    let panel_h = (872.0_f64.min(css_h * 0.91) * scale).round().max(240.0) as i32;
+    let x = pos.x + ((mon.width as i32 - panel_w) / 2);
+    let y = pos.y + ((mon.height as i32 - panel_h) / 2);
+    let _ = win.set_position(PhysicalPosition::new(x, y));
+    let _ = win.set_size(PhysicalSize::new(panel_w as u32, panel_h as u32));
+    log_line(format!("liquid-bounds: ({x},{y}) {panel_w}x{panel_h} scale={scale:.2}"));
+}
+
+#[cfg(not(target_os = "windows"))]
+fn fit_window_to_preset(_win: &tauri::WebviewWindow, _liquid: bool) {}
 
 fn main() {
     let dir = data_dir();
@@ -915,6 +1120,7 @@ fn main() {
             layout_raw: json!({ "version": 1, "showAllApps": false, "items": [] }),
             last_seen_layout: String::new(),
             native_glass: false,
+            glass_frame_due: false,
         }),
         refreshing: AtomicBool::new(false),
     };
@@ -943,7 +1149,7 @@ fn main() {
         }))
         .plugin(shortcut_plugin)
         .manage(state)
-        .invoke_handler(tauri::generate_handler![get_apps, get_layout, get_surface_mode, save_layout, launch, reveal_app, run_as_admin, get_system_theme, set_theme, hide, refresh, quit])
+        .invoke_handler(tauri::generate_handler![get_apps, get_layout, get_surface_mode, set_glass_surface, refresh_glass_frame, save_layout, launch, reveal_app, run_as_admin, get_system_theme, set_theme, hide, refresh, quit])
         .setup(move |app| {
             let handle = app.handle().clone();
             let win = app.get_webview_window("main").expect("main window missing");
@@ -986,6 +1192,7 @@ fn main() {
             #[cfg(target_os = "windows")]
             {
                 mark_tool_window(&win);
+                strip_native_caption(&win);
                 if initial_hidden {
                     start_minimized(&win);
                 }

@@ -1,10 +1,12 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark" data-theme-preset="midnight">
 <head>
   <meta charset="utf-8" />
+  <meta name="color-scheme" content="dark" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Lumen Launchpad</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="themes.css" />
 </head>
 <body>
   <div id="backdrop"><img id="backdropImg" alt="" /></div>
@@ -23,22 +25,10 @@
         <kbd id="clearHint">Esc</kbd>
       </label>
 
-      <button class="theme-toggle" id="btnTheme" type="button" title="主题：跟随系统" aria-label="切换主题">
-        <svg class="ti ti-auto" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17Z" fill="currentColor" stroke="none"/>
-        </svg>
-        <svg class="ti ti-light" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-          <circle cx="12" cy="12" r="4.2"/><path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M18.7 5.3l-1.6 1.6M6.9 17.1l-1.6 1.6"/>
-        </svg>
-        <svg class="ti ti-dark" viewBox="0 0 24 24" width="17" height="17" fill="currentColor">
-          <path d="M20.2 14.8A8.7 8.7 0 0 1 9.2 3.8 1 1 0 0 0 7.9 2.4a9.8 9.8 0 1 0 13.7 13.7 1 1 0 0 0-1.4-1.3Z"/>
-        </svg>
-      </button>
-
-      <button class="theme-toggle glass-toggle" id="btnGlass" type="button" title="面板外：实时桌面" aria-label="切换面板外背景">
-        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 3.1c3.4 4.2 6.3 7.4 6.3 11.1a6.3 6.3 0 0 1-12.6 0C5.7 10.5 8.6 7.3 12 3.1Z"/>
-          <path d="M9.2 14.3a2.9 2.9 0 0 0 2.6 2.8" opacity=".75"/>
+      <button class="theme-toggle" id="btnSettings" type="button" title="外观设置" aria-label="外观设置" aria-haspopup="dialog" aria-expanded="false" aria-controls="settingsOverlay">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.09a2 2 0 0 1-1-1.74v-.51a2 2 0 0 1 1-1.74l.15-.1a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
+          <circle cx="12" cy="12" r="3"/>
         </svg>
       </button>
 
@@ -57,17 +47,14 @@
           </svg>
         </div>
         <div class="empty-title" id="emptyTitle">没有找到应用</div>
-        <div class="empty-sub" id="emptySub">换个关键词，或者按 Esc 清空搜索</div>
       </div>
       <div class="loading" id="loading">
         <span class="loading-ring"></span>
-        <span>正在整理你的应用…</span>
+        <span>加载中</span>
       </div>
     </section>
 
     <div class="home-tools" id="homeTools" aria-label="整理主页">
-      <span class="home-hint">拖动排序 · 拖进文件夹归类</span>
-      <span class="tool-sep" aria-hidden="true"></span>
       <button class="tool-btn" id="btnAddApp" type="button" title="从全部应用中添加到主页">
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
         <span>添加应用</span>
@@ -104,31 +91,43 @@
           </div>
         </div>
         <div class="folder-grid" id="folderGrid"></div>
-        <div class="folder-empty" id="folderEmpty" hidden>空文件夹 · 点右上角「添加应用」放入第一个图标</div>
-        <div class="folder-foot">拖动图标调整顺序 · 拖到面板外移回主页 · 点 × 移出</div>
+        <div class="folder-empty" id="folderEmpty" hidden>空文件夹</div>
       </div>
     </div>
 
     <div class="picker-overlay" id="pickerOverlay" hidden>
       <div class="picker-panel" role="dialog" aria-modal="true" aria-label="添加应用">
         <div class="picker-head">
-          <div>
-            <div class="picker-title" id="pickerTitle">添加应用</div>
-            <div class="picker-sub">从全部应用里选一个，放到你想放的位置</div>
-          </div>
+          <div class="picker-title" id="pickerTitle">添加应用</div>
           <button class="ghost-btn" id="btnClosePicker" type="button" title="关闭" aria-label="关闭">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
           </button>
         </div>
         <label class="picker-search">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg>
-          <input id="pickerInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="搜索应用名、拼音全拼或首字母" aria-label="搜索要添加的应用" />
-          <kbd>Enter</kbd>
+          <input id="pickerInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="搜索应用" aria-label="搜索要添加的应用" />
         </label>
         <div class="picker-results" id="pickerResults"></div>
         <div class="picker-empty" id="pickerEmpty" hidden>没有匹配的应用</div>
-        <div class="picker-foot">↑↓ 选择 · Enter 添加 · Esc 取消</div>
       </div>
+    </div>
+
+    <div class="settings-overlay" id="settingsOverlay" hidden>
+      <section class="settings-panel" id="settingsPanel" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+        <header class="settings-head">
+          <div class="settings-heading">
+            <h2 class="settings-title" id="settingsTitle">外观设置</h2>
+          </div>
+          <button class="ghost-btn settings-close" id="btnCloseSettings" type="button" title="关闭外观设置（Esc）" aria-label="关闭外观设置">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+          </button>
+        </header>
+        <div class="settings-label">
+          <span>主题</span>
+          <span class="settings-current" id="settingsCurrent">当前：午夜蓝</span>
+        </div>
+        <div class="theme-grid" id="themeGrid" role="radiogroup" aria-label="选择外观主题"></div>
+      </section>
     </div>
   </main>
 
