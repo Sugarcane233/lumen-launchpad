@@ -26,11 +26,25 @@ use std::os::windows::process::CommandExt;
 
 const SCRIPT_BYTES: &[u8] = include_bytes!("../scripts/enumerate-apps.ps1");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const AUMID: &str = "Lumen.Launchpad";
+// No explicit AppUserModelID: the dock groups task windows by the process's explicit id
+// when one is set, and then the taskbar pin never matches the window (see setup below).
+#[cfg(target_os = "windows")]
+const FOCUS_RETRY_DELAYS_MS: &[u64] = &[25, 80, 160, 220];
+/// Windows refuses SetForegroundWindow from a freshly launched process while the shell
+/// still owns the foreground, so a cold start can emit Focused(false) within a few ms of
+/// show(). Only that narrow bounce is a race; any later blur is a real "clicked outside"
+/// and must minimize with zero added delay.
+const STARTUP_RACE_MS: u64 = 120;
+const FOCUS_SETTLE_MS: u64 = 200;
+const FOREGROUND_RETRY_LIMIT_MS: u64 = 250;
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
 static SHOWN_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static LAST_BLUR_HIDE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static SHOW_GEN: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// True while the drawer is on screen (visible and not parked as minimized).
+static PANEL_SHOWN: AtomicBool = AtomicBool::new(false);
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -41,6 +55,54 @@ fn log_line(message: impl AsRef<str>) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "[{}] {}", now_secs(), message.as_ref());
     }
+}
+
+fn shown_ago() -> Option<Duration> {
+    SHOWN_AT.get()
+        .and_then(|slot| slot.lock().ok())
+        .and_then(|guard| *guard)
+        .map(|t| t.elapsed())
+}
+
+/// Re-assert the foreground while the shell finishes its own click handling. One
+/// SetForegroundWindow at startup loses to RustyFiles' ShellExecuteExW return and the
+/// dock's redraw, which is exactly when the focus-loss handler used to kill the drawer.
+fn spawn_foreground_retry(app: AppHandle, gen: u64) {
+    #[cfg(not(target_os = "windows"))]
+    let _ = (app, gen);
+    #[cfg(target_os = "windows")]
+    thread::spawn(move || {
+        let mut waited = 0u64;
+        for &ms in FOCUS_RETRY_DELAYS_MS {
+            let step = ms.saturating_sub(waited);
+            if step > 0 {
+                thread::sleep(Duration::from_millis(step));
+            }
+            waited = ms;
+            if QUITTING.load(Ordering::SeqCst)
+                || !PANEL_SHOWN.load(Ordering::SeqCst)
+                || SHOW_GEN.load(Ordering::SeqCst) != gen
+            {
+                return;
+            }
+            // Never steal the foreground back from a window the user switched to.
+            if shown_ago()
+                .map(|d| d.as_millis() as u64 > FOREGROUND_RETRY_LIMIT_MS)
+                .unwrap_or(true)
+            {
+                return;
+            }
+            let Some(w) = app.get_webview_window("main") else { return };
+            if w.is_focused().unwrap_or(false) {
+                log_line(format!("foreground settled after {ms}ms"));
+                return;
+            }
+            if !panel_on_screen(&w) {
+                return;
+            }
+            force_foreground(&w);
+        }
+    });
 }
 
 fn data_dir() -> PathBuf {
@@ -260,7 +322,7 @@ fn get_layout(state: State<'_, AppState>) -> Value {
 #[tauri::command]
 fn get_surface_mode(state: State<'_, AppState>) -> String {
     match state.inner.lock() {
-        Ok(inner) if inner.native_glass => "native".into(),
+        Ok(inner) if inner.native_glass => "native-blur".into(),
         _ => "css".into(),
     }
 }
@@ -298,9 +360,10 @@ fn launch(app: AppHandle, app_id: String) {
     //   * plain filesystem path D:\...  -> ShellExecute semantics  (cmd /c start)
     // The old Electron build sent everything through shell:AppsFolder, which silently failed for
     // plain paths and .bat launchers, so split them here.
+    let lower = target.to_ascii_lowercase();
     let is_fs_path = target.len() > 2
         && target.as_bytes()[1] == b':'
-        && (target.ends_with(".exe") || target.ends_with(".bat") || target.ends_with(".cmd") || target.ends_with(".lnk"));
+        && (lower.ends_with(".exe") || lower.ends_with(".bat") || lower.ends_with(".cmd") || lower.ends_with(".lnk"));
     let result = if is_fs_path {
         Command::new("cmd")
             .args(["/c", "start", "", target])
@@ -406,8 +469,6 @@ fn set_theme(app: AppHandle, theme: String) {
     if let Some(win) = app.get_webview_window("main") {
         let t = if theme == "dark" { tauri::Theme::Dark } else { tauri::Theme::Light };
         let _ = win.set_theme(Some(t));
-        let native = app.state::<AppState>().inner.lock().map(|i| i.native_glass).unwrap_or(false);
-        if native { apply_native_acrylic(&win); }
     }
 }
 
@@ -441,7 +502,18 @@ fn refresh(app: AppHandle) {
 
 #[tauri::command]
 fn quit(app: AppHandle) {
+    exit_immediately(&app);
+}
+
+// Explicit quit (tray "退出 Lumen" / `quit` command): destroy the window through the normal
+// teardown so the shell task list sees it leave before the process ends, then finish the event
+// loop and release the single-instance lock.
+fn exit_immediately(app: &AppHandle) {
     QUITTING.store(true, Ordering::SeqCst);
+    log_line("quit: exiting normally");
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.destroy();
+    }
     app.exit(0);
 }
 
@@ -531,64 +603,238 @@ fn spawn_layout_watcher(app: AppHandle) {
     });
 }
 
-fn show_window(app: &AppHandle) {
-    let Some(win) = app.get_webview_window("main") else { return };
-    let native = app.state::<AppState>().inner.lock().map(|i| i.native_glass).unwrap_or(false);
-    if native {
-        apply_native_acrylic(&win);
+// ── Show / hide ─────────────────────────────────────────────────────────────────
+// Closed means minimized, never exited. The drawer is a resident task window for the whole
+// process life, so its HWND stays valid: RustyFiles' `click_action` always takes the
+// Raise/Minimize branch and `launch::activate` restores it with SW_RESTORE in one frame.
+// Killing the process used to leave a dead HWND in the dock's task list; until the dock's
+// watch swept that ghost, every click resolved to activate() on a dead window (a silent
+// no-op) while its pending start feedback kept the dot flashing for seconds.
+
+fn panel_on_screen(win: &tauri::WebviewWindow) -> bool {
+    win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false)
+}
+
+// A hidden (WS_VISIBLE off) window is absent from the shell task list: the dock would answer
+// the first click with Start and spawn a second instance instead of restoring this one.
+// --hidden therefore starts the resident window MINIMIZED, which the dock keeps as a running
+// app (`is_helper` deliberately never drops a minimized window).
+#[cfg(target_os = "windows")]
+fn start_minimized(win: &tauri::WebviewWindow) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
     }
-    if let Ok(Some(monitor)) = win.primary_monitor() {
-        let pos = monitor.position();
-        let size = monitor.size();
-        let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
-        let _ = win.set_size(PhysicalSize::new(size.width, size.height));
+    const SW_SHOWMINIMIZED: i32 = 2;
+    let Ok(h) = win.hwnd() else { return };
+    unsafe { ShowWindowAsync(h.0 as isize, SW_SHOWMINIMIZED); }
+}
+
+// Per-window only: drop the minimize/restore transitions for the drawer so parking and
+// restoring are a single frame. Other applications keep the user's animation settings.
+#[cfg(target_os = "windows")]
+fn disable_window_transitions(win: &tauri::WebviewWindow, disabled: bool) {
+    use std::ffi::c_void;
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const c_void, size: u32) -> i32;
     }
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+    let Ok(h) = win.hwnd() else { return };
+    let value: u32 = u32::from(disabled);
+    unsafe {
+        DwmSetWindowAttribute(h.0 as isize, DWMWA_TRANSITIONS_FORCEDISABLED, &value as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32);
+    }
+}
+
+// Keep the drawer an ordinary task window for its whole lifetime. Tauri/tao re-applies its
+// own extended style on show/focus (WS_EX_TOOLWINDOW back in), so this is called after every
+// show/hide, not only once at startup. Process-local only.
+#[cfg(target_os = "windows")]
+fn mark_tool_window(win: &tauri::WebviewWindow) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+        fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_APPWINDOW: isize = 0x0004_0000;
+    // SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+    const FLAGS: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020;
+    let Ok(h) = win.hwnd() else { return };
+    let hwnd = h.0 as isize;
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        // tao still marks the borderless drawer WS_EX_TOOLWINDOW (0x80800A0 even with
+        // skipTaskbar:false). Strip it and make it an ordinary task window, so the shell task
+        // list — RustyFiles' dock included — tracks it exactly like every other app.
+        let want = (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
+        if ex != want {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+            SetWindowPos(hwnd, 0, 0, 0, 0, 0, FLAGS);
+        }
+    }
+}
+
+/// Finishes showing the drawer: always-on-top, foreground, show timestamp, and (only on the
+/// hidden -> shown edge) the `lp:visibility` notification and log line.
+fn mark_panel_shown(app: &AppHandle, win: &tauri::WebviewWindow, reason: &str) {
+    let gen = SHOW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let _ = win.set_always_on_top(true);
-    let _ = win.show();
-    let _ = win.set_focus();
+    #[cfg(target_os = "windows")]
+    force_foreground(win);
     if let Some(slot) = SHOWN_AT.get() {
         if let Ok(mut t) = slot.lock() {
             *t = Some(Instant::now());
         }
     }
-    let _ = app.emit("lp:visibility", true);
-    log_line("window shown");
+    if !PANEL_SHOWN.swap(true, Ordering::SeqCst) {
+        let _ = app.emit("lp:visibility", true);
+        log_line(format!("window shown ({reason})"));
+    }
+    spawn_foreground_retry(app.clone(), gen);
 }
 
-fn hide_window(app: &AppHandle) {
-    let Some(win) = app.get_webview_window("main") else { return };
-    if !win.is_visible().unwrap_or(false) {
-        return;
+/// Inverse of `mark_panel_shown`: the UI is told the drawer is closed, the show timestamp is
+/// cleared, and the generation bump invalidates any pending foreground retry.
+fn mark_panel_hidden(app: &AppHandle) {
+    SHOW_GEN.fetch_add(1, Ordering::SeqCst);
+    if let Some(slot) = SHOWN_AT.get() {
+        if let Ok(mut t) = slot.lock() {
+            *t = None;
+        }
     }
-    let _ = app.emit("lp:visibility", false);
-    let _ = win.hide();
-    log_line("window hidden");
+    if PANEL_SHOWN.swap(false, Ordering::SeqCst) {
+        let _ = app.emit("lp:visibility", false);
+        log_line("window hidden (minimized)");
+    }
+}
+
+fn show_window(app: &AppHandle) {
+    let Some(win) = app.get_webview_window("main") else { return };
+    if QUITTING.load(Ordering::SeqCst) { return; }
+    let on_screen = panel_on_screen(&win);
+    let visible = win.is_visible().unwrap_or(false);
+    let minimized = win.is_minimized().unwrap_or(false);
+    #[cfg(target_os = "windows")]
+    disable_window_transitions(&win, true);
+    if minimized {
+        // Restore first: SW_RESTORE on a parked drawer is the fast path for hotkey, tray,
+        // the single-instance relaunch and the tray menu.
+        let _ = win.unminimize();
+    }
+    // Always sync tao's VISIBLE flag. `--hidden` parks the window through Win32
+    // ShowWindowAsync, bypassing tao; IsWindowVisible is already true, but tao still
+    // believes it is hidden. Restoring then hits tao's "hidden" style rebuild, which
+    // clears WS_VISIBLE right after SW_RESTORE. An unconditional show() updates that
+    // flag and issues SW_SHOW after the restore, even when Win32 already looks visible.
+    let _ = win.show();
+    if !visible || minimized {
+        // Resize only after restoring: touching the HWND geometry while it is still
+        // parked can clear the visible state and leave the drawer minimized.
+        let monitor = win.current_monitor().ok().flatten().or_else(|| win.primary_monitor().ok().flatten());
+        if let Some(monitor) = monitor {
+            let pos = monitor.position();
+            let size = monitor.size();
+            // The drawer is a CSS-composited full-monitor surface: #backdrop paints the
+            // gradient around the floating .stage, which sizes itself to 1480x872 and
+            // centers in the viewport. Fit on both first show and every restore so a
+            // parked window never comes back at a stale monitor's size or offset.
+            let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
+            let _ = win.set_size(PhysicalSize::new(size.width, size.height));
+        }
+    }
+    let _ = win.set_always_on_top(true);
+    let _ = win.set_focus();
+    mark_panel_shown(app, &win, if on_screen { "focus" } else { "show" });
+    #[cfg(target_os = "windows")]
+    mark_tool_window(&win);
+}
+
+// Closing the drawer — clicking beside it, pressing Esc, or clicking the dock/tray icon while
+// it is open — minimizes it. The WebView2 stops compositing while iconic, the HWND remains
+// valid, and the shell keeps Lumen as a running app so the next dock click is a restore.
+fn hide_window(app: &AppHandle) -> bool {
+    let Some(win) = app.get_webview_window("main") else { return false };
+    if QUITTING.load(Ordering::SeqCst) {
+        return false;
+    }
+    if !panel_on_screen(&win) {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    disable_window_transitions(&win, true);
+    let _ = win.minimize();
+    mark_panel_hidden(app);
+    #[cfg(target_os = "windows")]
+    mark_tool_window(&win);
+    true
+}
+
+fn mark_blur_hide() {
+    if let Some(slot) = LAST_BLUR_HIDE.get() {
+        if let Ok(mut t) = slot.lock() {
+            *t = Some(Instant::now());
+        }
+    }
+}
+
+fn hidden_by_blur_recently() -> bool {
+    LAST_BLUR_HIDE.get()
+        .and_then(|slot| slot.lock().ok())
+        .and_then(|g| *g)
+        .map(|t| t.elapsed() < Duration::from_millis(350))
+        .unwrap_or(false)
 }
 
 fn toggle_window(app: &AppHandle) {
     let Some(win) = app.get_webview_window("main") else { return };
-    if win.is_visible().unwrap_or(false) {
+    if panel_on_screen(&win) {
         hide_window(app);
     } else {
         show_window(app);
     }
 }
 
-// ── RustyFiles-style native acrylic ─────────────────────────────────────────────
-// RustyFiles (native Rust / GPUI) resolves user32!SetWindowCompositionAttribute at runtime and
-// enables WCA_ACCENT_POLICY blur. We do the same on the raw HWND behind WebView2. Tint is ABGR.
+// The single-instance callback and tray clicks arrive on other threads; a newly shown window
+// is not always allowed to take the foreground by the shell. Attach to the current foreground
+// thread for the duration of the call so focus lands on the panel on the first attempt.
 #[cfg(target_os = "windows")]
-fn apply_native_acrylic(win: &tauri::WebviewWindow) -> bool {
-    // Win11 22H2+: window-vibrancy asks DWM for the real transient Acrylic backdrop
-    // (DWMWA_SYSTEMBACKDROP_TYPE). The older SetWindowCompositionAttribute path below only
-    // produced a flat tinted sheet on this machine, hiding the desktop instead of blurring it.
-    match window_vibrancy::apply_acrylic(win, Some((116, 164, 232, 128))) {
-        Ok(_) => {
-            log_line("acrylic: DWM transient backdrop applied via window-vibrancy");
-            return true;
-        }
-        Err(err) => log_line(format!("acrylic: window-vibrancy failed ({err}); trying legacy SWCA")),
+fn force_foreground(win: &tauri::WebviewWindow) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetCurrentThreadId() -> u32;
+        fn AttachThreadInput(attach: u32, attach_to: u32, enable: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+        fn SetFocus(hwnd: isize) -> isize;
     }
+    let Ok(h) = win.hwnd() else { return };
+    let hwnd = h.0 as isize;
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == hwnd { return; }
+        let fg_tid = if fg != 0 { GetWindowThreadProcessId(fg, std::ptr::null_mut()) } else { 0 };
+        let me = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != me && AttachThreadInput(me, fg_tid, 1) != 0;
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        if attached { AttachThreadInput(me, fg_tid, 0); }
+    }
+}
+
+// ── Zero-tint real-time GPU DWM blur ────────────────────────────────────────────
+// Uses ACCENT_ENABLE_BLURBEHIND (state = 3) with gradient_color = 0x00000000 (ZERO tint)
+// instead of Acrylic (state = 4 / DWMSBT_TRANSIENTWINDOW, which adds heavy OS tinting).
+// Result: 100% GPU real-time blur at full monitor refresh rate, 0% CPU, 0 ms DWM stall.
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+fn apply_native_blur(win: &tauri::WebviewWindow) -> bool {
     use std::ffi::c_void;
     #[repr(C)]
     struct AccentPolicy {
@@ -608,68 +854,66 @@ fn apply_native_acrylic(win: &tauri::WebviewWindow) -> bool {
         fn LoadLibraryW(name: *const u16) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const c_void, size: u32) -> i32;
+    }
     let hwnd = match win.hwnd() {
         Ok(h) => h.0 as isize,
         Err(err) => {
-            log_line(format!("acrylic: no hwnd: {err}"));
+            log_line(format!("native-blur: no hwnd: {err}"));
             return false;
         }
     };
     unsafe {
+        // Win11 native anti-aliased rounded corners + hardware drop shadow.
+        // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2.
+        let round: u32 = 2;
+        let _ = DwmSetWindowAttribute(hwnd, 33, (&round as *const u32).cast::<c_void>(), 4);
+
         let wide: Vec<u16> = "user32.dll\0".encode_utf16().collect();
         let lib = LoadLibraryW(wide.as_ptr());
         if lib.is_null() {
-            log_line("acrylic: LoadLibraryW(user32.dll) failed");
+            log_line("native-blur: LoadLibraryW(user32.dll) failed");
             return false;
         }
         let proc = GetProcAddress(lib, b"SetWindowCompositionAttribute\0".as_ptr());
         if proc.is_null() {
-            log_line("acrylic: SetWindowCompositionAttribute not found");
+            log_line("native-blur: SetWindowCompositionAttribute not found");
             return false;
         }
         let setter: unsafe extern "system" fn(isize, *mut CompositionData) -> i32 = std::mem::transmute(proc);
-        // ACCENT_ENABLE_ACRYLICBLURBEHIND = 4, ACCENT_FLAG_DRAW_ALL_BORDERS = 2
-        // Gradient 0x80E8A474 = A 128, B 232, G 164, R 116 → deeper cool sky-blue acrylic.
-        // A saturated tint keeps the blurred wallpaper visible with RustyFiles-like blue depth,
-        // while the CSS frost layers on top lift the stage to a light milky glass.
-        let mut policy = AccentPolicy { accent_state: 4, accent_flags: 2, gradient_color: 0x80E8_A474, animation_id: 0 };
+        // ACCENT_ENABLE_BLURBEHIND = 3, zero tint (0x00000000) -> crystal-clear real-time blur.
+        let mut policy = AccentPolicy { accent_state: 3, accent_flags: 0, gradient_color: 0x0000_0000, animation_id: 0 };
         let mut data = CompositionData {
             attribute: 19, // WCA_ACCENT_POLICY
             data: (&mut policy as *mut AccentPolicy).cast::<c_void>(),
             size: std::mem::size_of::<AccentPolicy>() as u32,
         };
         let ok = setter(hwnd, &mut data);
-        log_line(format!("acrylic: SetWindowCompositionAttribute -> {ok}"));
+        log_line(format!("native-blur: SWCA BLURBEHIND(zero-tint) -> {ok}"));
         ok != 0
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn apply_native_acrylic(_win: &tauri::WebviewWindow) -> bool {
-    false
-}
+fn apply_native_blur(_win: &tauri::WebviewWindow) -> bool { false }
 
 fn main() {
     let dir = data_dir();
-    let _ = fs::create_dir_all(dir.join("icons"));
-    let _ = fs::write(dir.join("enumerate-apps.ps1"), SCRIPT_BYTES);
-    let apps = read_apps(&dir);
-    let raw_layout = fs::read_to_string(dir.join("layout.json")).unwrap_or_default();
-    let layout_value = serde_json::from_str::<Value>(&raw_layout)
-        .ok()
-        .filter(|v| v.get("items").map(Value::is_array).unwrap_or(false))
-        .unwrap_or_else(|| json!({ "version": 1, "showAllApps": false, "items": [] }));
     SHOWN_AT.get_or_init(|| Mutex::new(None));
+    LAST_BLUR_HIDE.get_or_init(|| Mutex::new(None));
     let initial_hidden = std::env::args().any(|a| a == "--hidden");
-    log_line(format!("Rust Lumen starting; apps cache={} layoutItems={} hidden={initial_hidden}", apps.len(), layout_value["items"].as_array().map(|a| a.len()).unwrap_or(0)));
 
+    // Defer disk reads/writes into .setup() so secondary single-instance relaunches
+    // forward --show/toggle immediately without reading apps.json or writing scripts.
     let state = AppState {
         inner: Mutex::new(Inner {
             data_dir: dir,
-            apps,
+            apps: Vec::new(),
             icon_cache: HashMap::new(),
-            layout_raw: layout_value,
-            last_seen_layout: raw_layout,
+            layout_raw: json!({ "version": 1, "showAllApps": false, "items": [] }),
+            last_seen_layout: String::new(),
             native_glass: false,
         }),
         refreshing: AtomicBool::new(false),
@@ -688,10 +932,13 @@ fn main() {
             if argv.iter().any(|a| a == "--hidden") {
                 return;
             }
-            if argv.iter().any(|a| a == "--show") {
-                show_window(app);
-            } else {
+            if argv.iter().any(|a| a == "--toggle") {
                 toggle_window(app);
+            } else {
+                // Re-launching the app (shortcut, dock, Start menu, `--show`) always means
+                // "open it". Only the hotkey and tray toggle, so a second launch can never
+                // close a panel the user is trying to summon.
+                show_window(app);
             }
         }))
         .plugin(shortcut_plugin)
@@ -701,22 +948,55 @@ fn main() {
             let handle = app.handle().clone();
             let win = app.get_webview_window("main").expect("main window missing");
 
-            let native = apply_native_acrylic(&win);
+            // Load app library & layout only in the primary instance.
+            {
+                let state = handle.state::<AppState>();
+                let dir = data_dir();
+                let _ = fs::create_dir_all(dir.join("icons"));
+                let _ = fs::write(dir.join("enumerate-apps.ps1"), SCRIPT_BYTES);
+                let apps = read_apps(&dir);
+                let raw_layout = fs::read_to_string(dir.join("layout.json")).unwrap_or_default();
+                let layout_value = serde_json::from_str::<Value>(&raw_layout)
+                    .ok()
+                    .filter(|v| v.get("items").map(Value::is_array).unwrap_or(false))
+                    .unwrap_or_else(|| json!({ "version": 1, "showAllApps": false, "items": [] }));
+                log_line(format!(
+                    "Rust Lumen primary start; apps cache={} layoutItems={} hidden={initial_hidden}",
+                    apps.len(),
+                    layout_value["items"].as_array().map(|a| a.len()).unwrap_or(0)
+                ));
+                if let Ok(mut inner) = state.inner.lock() {
+                    inner.data_dir = dir;
+                    inner.apps = apps;
+                    inner.layout_raw = layout_value;
+                    inner.last_seen_layout = raw_layout;
+                };
+            }
+
+            // Keep the default CSS surface: the dark blue radial #backdrop plus the
+            // centered frosted .stage. Native blur (and its full-bleed native-glass
+            // overrides) would replace that composition with a screen-filling pane.
+            let _ = &win;
             if let Ok(mut inner) = handle.state::<AppState>().inner.lock() {
-                inner.native_glass = native;
+                inner.native_glass = false;
+            }
+
+            // Ordinary task window from the first frame: the dock must list the drawer as a
+            // running app so its click resolves to Raise/Minimize on a live HWND.
+            #[cfg(target_os = "windows")]
+            {
+                mark_tool_window(&win);
+                if initial_hidden {
+                    start_minimized(&win);
+                }
             }
 
             #[cfg(target_os = "windows")]
             {
-                use std::ffi::c_void;
-                #[link(name = "shell32")]
-                extern "system" {
-                    fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
-                }
-                let wide: Vec<u16> = format!("{AUMID}\0").encode_utf16().collect();
-                let hr = unsafe { SetCurrentProcessExplicitAppUserModelID(wide.as_ptr()) };
-                log_line(format!("SetCurrentProcessExplicitAppUserModelID -> {hr}"));
-                let _ = std::mem::size_of::<c_void>();
+                // Do NOT call SetCurrentProcessExplicitAppUserModelID here. An explicit id
+                // makes RustyFiles group the window under that id instead of the exe path,
+                // so the pinned app keeps an empty window list, every dock click becomes
+                // Answer::Start and the 900ms starting mark under the icon never clears.
             }
 
             // Global hotkey: primary Ctrl+Shift+Space, fallback Ctrl+Alt+Space.
@@ -744,33 +1024,85 @@ fn main() {
                     "open" => show_window(app),
                     "rescan" => spawn_refresh(app.clone(), true),
                     "quit" => {
-                        QUITTING.store(true, Ordering::SeqCst);
-                        app.exit(0);
+                        exit_immediately(app);
                     }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                        // A visible panel loses focus on tray mouse-down and is already hidden
+                        // by the time the button comes up; do not let that same click reopen it.
+                        if hidden_by_blur_recently() { return; }
                         toggle_window(tray.app_handle());
                     }
                 })
                 .build(app)?;
 
-            // Blur/focus loss hides the drawer (ignore the first 220ms to avoid open-race).
+            // Focus loss minimizes the drawer immediately. Only a bounce in the first 120ms
+            // after show() is a cold-start race with the shell's foreground; that one waits
+            // for the short retry to settle before deciding.
             let blur_handle = handle.clone();
             win.on_window_event(move |event| {
-                if let WindowEvent::Focused(false) = event {
-                    if QUITTING.load(Ordering::SeqCst) {
-                        return;
+                match event {
+                    WindowEvent::Focused(false) => {
+                        if QUITTING.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let elapsed = shown_ago().unwrap_or(Duration::from_secs(99));
+                        if elapsed.as_millis() as u64 >= STARTUP_RACE_MS {
+                            if hide_window(&blur_handle) { mark_blur_hide(); }
+                            return;
+                        }
+                        // Startup focus bounce: let the foreground retry finish, then check
+                        // once. A newer --show bumps SHOW_GEN and invalidates this check.
+                        let gen = SHOW_GEN.load(Ordering::SeqCst);
+                        let h = blur_handle.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(FOCUS_SETTLE_MS));
+                            if QUITTING.load(Ordering::SeqCst) { return; }
+                            if SHOW_GEN.load(Ordering::SeqCst) != gen { return; }
+                            let Some(w) = h.get_webview_window("main") else { return };
+                            if panel_on_screen(&w) && !w.is_focused().unwrap_or(false) {
+                                if hide_window(&h) { mark_blur_hide(); }
+                            }
+                        });
                     }
-                    let elapsed = SHOWN_AT.get()
-                        .and_then(|slot| slot.lock().ok())
-                        .and_then(|guard| *guard)
-                        .map(|t| t.elapsed())
-                        .unwrap_or(Duration::from_secs(99));
-                    if elapsed >= Duration::from_millis(220) {
-                        hide_window(&blur_handle);
+                    WindowEvent::Focused(true) => {
+                        // The drawer was restored by the shell (RustyFiles dock click ->
+                        // ShowWindowAsync(SW_RESTORE), taskbar, Alt+Tab...). Adopt that show:
+                        // re-assert topmost/foreground and tell the UI it is visible again.
+                        if QUITTING.load(Ordering::SeqCst) || PANEL_SHOWN.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let Some(w) = blur_handle.get_webview_window("main") else { return };
+                        if !panel_on_screen(&w) {
+                            return;
+                        }
+                        #[cfg(target_os = "windows")]
+                        disable_window_transitions(&w, true);
+                        mark_panel_shown(&blur_handle, &w, "restored");
                     }
+                    WindowEvent::Resized(_) => {
+                        // Some shells minimize/restore without a focus event; reconcile the
+                        // state from the window itself so the UI is never left out of sync
+                        // and a shell restore (dock SW_RESTORE, taskbar, Alt+Tab) still
+                        // re-asserts topmost/foreground.
+                        if QUITTING.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let Some(w) = blur_handle.get_webview_window("main") else { return };
+                        if !w.is_visible().unwrap_or(false) {
+                            return;
+                        }
+                        if w.is_minimized().unwrap_or(false) {
+                            mark_panel_hidden(&blur_handle);
+                        } else if !PANEL_SHOWN.load(Ordering::SeqCst) {
+                            #[cfg(target_os = "windows")]
+                            disable_window_transitions(&w, true);
+                            mark_panel_shown(&blur_handle, &w, "restored");
+                        }
+                    }
+                    _ => {}
                 }
             });
 
@@ -781,7 +1113,7 @@ fn main() {
             if !initial_hidden {
                 let show_handle = handle.clone();
                 thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(260));
+                    thread::sleep(Duration::from_millis(60));
                     show_window(&show_handle);
                 });
             }

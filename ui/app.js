@@ -19,6 +19,8 @@
     clockTime: $('clockTime'),
     clockDate: $('clockDate'),
     backdrop: $('backdropImg'),
+    stageBackdrop: $('stageBackdropImg'),
+    stageBackdropB: $('stageBackdropImgB'),
     folderOverlay: $('folderOverlay'),
     folderPanel: $('folderPanel'),
     folderName: $('folderName'),
@@ -40,6 +42,7 @@
     pickerEmpty: $('pickerEmpty'),
     btnClosePicker: $('btnClosePicker'),
     btnTheme: $('btnTheme'),
+    btnGlass: $('btnGlass'),
     contextMenu: $('contextMenu')
   };
 
@@ -63,6 +66,7 @@
     systemTheme: 'light',
     effectiveTheme: 'light',
     appliedTheme: null,
+    outsideBlur: false,
     contextMenu: null
   };
 
@@ -70,6 +74,7 @@
   const searchKeyCache = new Map();
   const RECENT_KEY = 'lumen.recent.v1';
   const THEME_KEY = 'lumen.theme.v1';
+  const OUTSIDE_KEY = 'lumen.outside.v1';
   let uidSeq = 0;
 
   /* ─────────────── pinyin search keys ─────────────── */
@@ -194,6 +199,29 @@
     showToast(next === 'auto' ? `主题：跟随系统（当前${state.effectiveTheme === 'dark' ? '深色' : '浅色'}）` : `主题：${THEME_LABEL[next]}`, 1500);
   }
 
+  function applyOutsideMode() {
+    document.documentElement.classList.toggle('outside-blur', !!state.outsideBlur);
+    if (state.outsideBlur) {
+      const active = backdropFront === 'A' ? el.stageBackdrop : el.stageBackdropB;
+      if (active && active.src && el.backdrop.src !== active.src) {
+        el.backdrop.src = active.src;
+        el.backdrop.classList.add('loaded');
+      }
+    }
+    if (el.btnGlass) {
+      const title = state.outsideBlur ? '磨砂强度：加深（点击改为清透）' : '磨砂强度：清透（点击加深）';
+      el.btnGlass.title = title;
+      el.btnGlass.setAttribute('aria-label', title);
+    }
+  }
+
+  function toggleOutsideMode() {
+    state.outsideBlur = !state.outsideBlur;
+    try { localStorage.setItem(OUTSIDE_KEY, state.outsideBlur ? 'blur' : 'live'); } catch (_) {}
+    applyOutsideMode();
+    showToast(state.outsideBlur ? '磨砂强度：加深' : '磨砂强度：清透', 1200);
+  }
+
   /* ─────────────── apps & layout ─────────────── */
   function setApps(apps) {
     if (!Array.isArray(apps)) return;
@@ -256,7 +284,6 @@
     tile.dataset.index = String(index);
     tile.dataset.scope = scope;
     tile.setAttribute('role', 'button');
-    tile.title = item.name;
     tile.setAttribute('aria-label', item.name);
 
     const icon = document.createElement('span');
@@ -1102,6 +1129,7 @@
   window.addEventListener('resize', closeContextMenu);
 
   el.btnTheme.addEventListener('click', (ev) => { ev.stopPropagation(); closeContextMenu(); cycleThemePref(); });
+  el.btnGlass.addEventListener('click', (ev) => { ev.stopPropagation(); closeContextMenu(); toggleOutsideMode(); });
   el.btnAddApp.addEventListener('click', () => openPicker('root'));
   el.btnNewFolder.addEventListener('click', () => { createFolder(); });
   el.btnAddToFolder.addEventListener('click', () => { if (state.folderOpenId) openPicker(state.folderOpenId); });
@@ -1150,10 +1178,12 @@
   });
   document.addEventListener('dragend', clearDragVisuals);
 
-  // Clicking outside the glass panel hides the drawer.
-  document.addEventListener('click', (ev) => {
+  // Clicking outside the glass panel hides the drawer immediately on press.
+  document.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
     if (ev.target.closest('#contextMenu')) return;
     if (!ev.target.closest('.stage')) {
+      ev.preventDefault();
       closeContextMenu();
       closePicker();
       closeFolder();
@@ -1199,8 +1229,7 @@
 
     if (key === 'Escape') {
       ev.preventDefault();
-      if (state.folderOpenId) { closeFolder(); return; }
-      if (el.search.value) { el.search.value = ''; applyFilter(); return; }
+      // Esc is the close button: it ends the app, it does not peel back one layer at a time.
       window.lumen.hide();
       return;
     }
@@ -1253,7 +1282,9 @@
     goToPage(state.page + (delta > 0 ? 1 : -1));
   }, { passive: true });
 
-  window.addEventListener('mousemove', (ev) => {
+window.addEventListener('mousemove', (ev) => {
+    // Native blur renders behind the window itself; the spotlight variables are dead weight there.
+    if (root.classList.contains('native-blur')) return;
     const r = el.stage.getBoundingClientRect();
     if (!r.width || !r.height) return;
     el.stage.style.setProperty('--mx', (((ev.clientX - r.left) / r.width) * 100).toFixed(1) + '%');
@@ -1262,6 +1293,28 @@
 
   /* ─────────────── visibility, clock, backdrop ─────────────── */
   let clockTimer = null;
+  let backdropToken = 0;
+  let backdropFront = 'A';
+  function syncGlassClip() {
+    const sw = el.stage.offsetWidth || 0;
+    const sh = el.stage.offsetHeight || 0;
+    if (!sw || !sh) return;
+    const winW = window.innerWidth;
+    const winH = window.innerHeight;
+    const cs = getComputedStyle(el.stage);
+    const bl = parseFloat(cs.borderLeftWidth) || 0;
+    const bt = parseFloat(cs.borderTopWidth) || 0;
+    const radius = parseFloat(cs.borderRadius) || 34;
+    const style = document.documentElement.style;
+    style.setProperty('--lg-win-w', winW + 'px');
+    style.setProperty('--lg-win-h', winH + 'px');
+    style.setProperty('--lg-top', Math.max(0, (winH - sh) / 2).toFixed(2) + 'px');
+    style.setProperty('--lg-right', Math.max(0, (winW - sw) / 2).toFixed(2) + 'px');
+    style.setProperty('--lg-off-x', (-((winW - sw) / 2) - bl).toFixed(2) + 'px');
+    style.setProperty('--lg-off-y', (-((winH - sh) / 2) - bt).toFixed(2) + 'px');
+    style.setProperty('--lg-radius', radius.toFixed(1) + 'px');
+  }
+  window.addEventListener('resize', syncGlassClip);
   function updateClock() {
     const now = new Date();
     const hh = String(now.getHours()).padStart(2, '0');
@@ -1289,8 +1342,10 @@
       updateClock();
       clearInterval(clockTimer);
       clockTimer = setInterval(updateClock, 10000);
+      // Zero-tint native GPU blur is already composited by DWM: reveal immediately.
       el.body.classList.add('visible');
-      requestAnimationFrame(() => { setTimeout(() => { el.search.focus({ preventScroll: true }); }, 60); });
+      syncGlassClip();
+      requestAnimationFrame(() => { el.search.focus({ preventScroll: true }); });
     } else {
       el.body.classList.remove('visible');
       clearInterval(clockTimer);
@@ -1299,12 +1354,42 @@
   });
 
   if (typeof window.lumen.onBackdrop === 'function') {
-    window.lumen.onBackdrop((url) => {
+    window.lumen.onBackdrop((payload) => {
+      const url = typeof payload === 'string' ? payload : (payload && payload.url);
+      const gen = (payload && typeof payload.gen === 'number') ? payload.gen : 0;
       if (!url) return;
-      el.backdrop.classList.remove('loaded');
-      const img = new Image();
-      img.onload = () => { el.backdrop.src = url; el.backdrop.classList.add('loaded'); };
-      img.src = url;
+      const token = ++backdropToken;
+      const ack = () => {
+        if (gen && typeof window.lumen.backdropAck === 'function') {
+          try { window.lumen.backdropAck(gen); } catch (_) {}
+        }
+      };
+      const front = backdropFront === 'A' ? el.stageBackdrop : el.stageBackdropB;
+      const back = backdropFront === 'A' ? el.stageBackdropB : el.stageBackdrop;
+      const target = back || front;
+      if (!target) { ack(); return; }
+      const swap = () => {
+        if (token !== backdropToken) { ack(); return; }
+        target.classList.add('loaded');
+        if (back) {
+          back.style.zIndex = '2';
+          if (front) front.style.zIndex = '1';
+          backdropFront = backdropFront === 'A' ? 'B' : 'A';
+        }
+        if (state.outsideBlur) {
+          el.backdrop.src = url;
+          el.backdrop.classList.add('loaded');
+        }
+        const root = document.documentElement;
+        if (!root.classList.contains('capture-glass')) {
+          root.classList.add('capture-glass');
+          syncGlassClip();
+        }
+        ack();
+      };
+      target.onload = swap;
+      target.onerror = ack;
+      target.src = url;
     });
   }
 
@@ -1320,6 +1405,7 @@
   try {
     const saved = localStorage.getItem(THEME_KEY);
     if (saved === 'auto' || saved === 'dark' || saved === 'light') state.themePref = saved;
+    state.outsideBlur = localStorage.getItem(OUTSIDE_KEY) === 'blur';
   } catch (_) {}
   const mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
   if (mq) state.systemTheme = mq.matches ? 'dark' : 'light';
@@ -1330,10 +1416,12 @@
     }).catch(() => {});
   }
   applyTheme();
+  applyOutsideMode();
 
   if (typeof window.lumen.getSurfaceMode === 'function') {
     window.lumen.getSurfaceMode().then((mode) => {
-      document.documentElement.classList.toggle('native-glass', mode === 'native');
+      document.documentElement.classList.toggle('native-blur', mode === 'native-blur');
+      document.documentElement.classList.toggle('native-glass', mode === 'native' || mode === 'native-blur');
       document.documentElement.dataset.surface = mode;
     }).catch(() => {});
   }

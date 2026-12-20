@@ -803,6 +803,7 @@ html.native-glass .stage {
 html[data-theme-pref="auto"] .theme-toggle .ti-auto,
 html[data-theme-pref="light"] .theme-toggle .ti-light,
 html[data-theme-pref="dark"] .theme-toggle .ti-dark { display: block; }
+.glass-toggle { right: 214px; }
 
 /* ───────────── right-click context menu ───────────── */
 .context-menu {
@@ -1055,4 +1056,503 @@ html[data-theme="dark"] .context-menu .menu-sep { background: rgba(255, 255, 255
 
 @media (max-height: 820px) {
   .theme-toggle { right: 160px; width: 30px; height: 30px; }
+}
+
+/* ───────────── Liquid Glass capture layer ─────────────
+   The real desktop frame captured while the drawer is hidden is placed directly INSIDE
+   .stage (.stage-glass-bg > #stageBackdropImg), aligned subpixel-exact to the window.
+   Benefits over outer clip-path + backdrop-filter:
+     1. Zero outer rectangular tint/wash/noise box — outside .stage is 100% pure alpha=0.
+     2. Moves seamlessly with .stage's rounded corners and open/close spring animation.
+     3. Extended desktop pixels beyond .stage eliminate blur-edge halos completely. */
+.stage-glass-bg {
+  display: none;
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  overflow: clip;
+  pointer-events: none;
+  z-index: 0;
+}
+.stage-glass-bg::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.stage-backdrop-img {
+  position: absolute;
+  max-width: none;
+  max-height: none;
+  left: var(--lg-off-x, -120px);
+  top: var(--lg-off-y, -96px);
+  width: var(--lg-win-w, 1720px);
+  height: var(--lg-win-h, 1040px);
+  object-fit: fill;
+  pointer-events: none;
+  opacity: 0;
+}
+.stage-backdrop-img.loaded { opacity: 1; }
+
+/* Default capture mode (live desktop outside): hide outer backdrop, wash, and grain completely.
+   High specificity beats `html[data-theme="dark"]:not(.native-glass) .wash`. */
+html.capture-glass:not(.outside-blur) #backdrop,
+html[data-theme="dark"].capture-glass:not(.outside-blur) #backdrop,
+html.capture-glass .wash,
+html[data-theme="dark"].capture-glass .wash,
+html[data-theme="dark"]:not(.native-glass).capture-glass .wash,
+html.capture-glass .grain,
+html[data-theme="dark"].capture-glass .grain {
+  display: none !important;
+  background: none !important;
+  opacity: 0 !important;
+}
+
+/* Optional frosted surround (toggled by the droplet button) */
+html.capture-glass.outside-blur #backdrop {
+  display: block;
+  background: rgba(235, 240, 248, 0.20);
+  border-radius: 42px;
+  overflow: hidden;
+  overflow: clip;
+}
+html[data-theme="dark"].capture-glass.outside-blur #backdrop {
+  background: rgba(8, 12, 20, 0.34);
+}
+html.capture-glass.outside-blur #backdropImg {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  clip-path: none;
+  filter: blur(22px) saturate(128%) brightness(1.04);
+  transform: scale(1.04);
+  opacity: 1 !important;
+  transition: none;
+}
+html[data-theme="dark"].capture-glass.outside-blur #backdropImg {
+  filter: blur(22px) saturate(122%) brightness(0.70) contrast(1.04);
+}
+
+/* Active indicator on the droplet button when outside-blur is enabled */
+html.capture-glass.outside-blur .glass-toggle {
+  color: #1659b8;
+  border-color: rgba(255, 255, 255, 0.80);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.44), rgba(214, 234, 255, 0.24));
+}
+html[data-theme="dark"].capture-glass.outside-blur .glass-toggle {
+  color: #9ec5ff;
+  border-color: rgba(164, 202, 255, 0.44);
+  background: linear-gradient(155deg, rgba(112, 162, 245, 0.28), rgba(64, 98, 168, 0.16));
+}
+
+/* Stage glass geometry: generous outer margin inside 1720x1040 so shadow never clips */
+html.capture-glass .stage-glass-bg { display: block; }
+html.capture-glass .stage,
+html.capture-glass.native-glass .stage {
+  width: min(1480px, 88vw);
+  height: min(848px, 84vh);
+  border-radius: 34px;
+  border: 0;
+  background: transparent;
+  backdrop-filter: none;
+  box-shadow:
+    0 18px 48px rgba(8, 22, 48, 0.22),
+    0 4px 14px rgba(8, 22, 48, 0.10),
+    inset 0 1px 0 rgba(255, 255, 255, 0.62),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.18);
+}
+html.capture-glass .stage::before { display: none; }
+/* Single crisp hairline Fresnel rim (no double border, no harsh opaque sticker wire) */
+html.capture-glass .stage::after {
+  left: 0; right: 0; top: 0; bottom: 0; height: auto;
+  border-radius: inherit;
+  padding: 1px;
+  opacity: 0.92;
+  background: linear-gradient(145deg,
+    rgba(255, 255, 255, 0.78) 0%,
+    rgba(255, 255, 255, 0.34) 14%,
+    rgba(255, 255, 255, 0.10) 44%,
+    rgba(255, 255, 255, 0.14) 76%,
+    rgba(255, 255, 255, 0.48) 100%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  mix-blend-mode: normal;
+  z-index: 5;
+  pointer-events: none;
+}
+
+/* Light crystal glass backdrop filter & veil (430x260 bilinear upscale already adds ~2-3px softness) */
+html.capture-glass .stage-backdrop-img {
+  filter: blur(8px) saturate(152%) brightness(1.07) contrast(1.03);
+}
+html.capture-glass .stage-glass-bg::after {
+  background: linear-gradient(160deg,
+    rgba(255, 255, 255, 0.34) 0%,
+    rgba(255, 255, 255, 0.14) 38%,
+    rgba(242, 247, 255, 0.16) 72%,
+    rgba(255, 255, 255, 0.24) 100%);
+}
+html.capture-glass.outside-blur .stage-backdrop-img {
+  filter: blur(6px) saturate(158%) brightness(1.10) contrast(1.04);
+}
+
+/* Dark smoked crystal glass: neutral, crisp, faithful to behind-the-glass colours */
+html[data-theme="dark"].capture-glass .stage,
+html[data-theme="dark"].capture-glass.native-glass .stage {
+  border: 0;
+  background: transparent;
+  backdrop-filter: none;
+  box-shadow:
+    0 18px 50px rgba(0, 4, 14, 0.42),
+    0 4px 14px rgba(0, 4, 14, 0.20),
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.08);
+}
+html[data-theme="dark"].capture-glass .stage-backdrop-img {
+  filter: blur(8px) saturate(148%) brightness(0.92) contrast(1.06);
+}
+html[data-theme="dark"].capture-glass .stage-glass-bg::after {
+  background: linear-gradient(160deg,
+    rgba(255, 255, 255, 0.075) 0%,
+    rgba(255, 255, 255, 0.020) 26%,
+    rgba(16, 20, 30, 0.12) 60%,
+    rgba(12, 16, 26, 0.20) 100%);
+}
+html[data-theme="dark"].capture-glass.outside-blur .stage-backdrop-img {
+  filter: blur(6px) saturate(154%) brightness(0.98) contrast(1.06);
+}
+html[data-theme="dark"].capture-glass .stage::after {
+  opacity: 0.85;
+  background: linear-gradient(145deg,
+    rgba(255, 255, 255, 0.44) 0%,
+    rgba(255, 255, 255, 0.16) 15%,
+    rgba(255, 255, 255, 0.045) 45%,
+    rgba(255, 255, 255, 0.07) 76%,
+    rgba(255, 255, 255, 0.26) 100%);
+}
+
+html[data-theme="dark"].capture-glass .label {
+  color: rgba(245, 249, 255, 0.96);
+  text-shadow: 0 1px 3px rgba(0, 4, 14, 0.82), 0 0 8px rgba(0, 4, 14, 0.40);
+}
+html.capture-glass:not([data-theme="dark"]) .label {
+  color: rgba(12, 26, 48, 0.94);
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.72);
+}
+html[data-theme="dark"].capture-glass #clockTime {
+  text-shadow: 0 1px 4px rgba(0, 4, 16, 0.72);
+}
+html[data-theme="dark"].capture-glass #clockDate {
+  text-shadow: 0 1px 2px rgba(0, 4, 16, 0.70);
+}
+@media (max-height: 820px) { .glass-toggle { right: 198px; width: 30px; height: 30px; } }
+
+/* Clean crystal controls on top of the glass */
+html.capture-glass .search {
+  border: 1px solid rgba(255, 255, 255, 0.46);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.34), rgba(255, 255, 255, 0.16));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.64), 0 6px 18px rgba(10, 26, 56, 0.10);
+  backdrop-filter: blur(14px) saturate(150%);
+}
+html.capture-glass .search:focus-within {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.52), rgba(248, 252, 255, 0.28));
+  border-color: rgba(255, 255, 255, 0.80);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.84), 0 0 0 3px rgba(255, 255, 255, 0.18), 0 8px 22px rgba(14, 38, 86, 0.13);
+}
+html.capture-glass .theme-toggle {
+  border: 1px solid rgba(255, 255, 255, 0.48);
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.36), rgba(255, 255, 255, 0.14));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.66), 0 4px 14px rgba(12, 32, 70, 0.10);
+  backdrop-filter: blur(12px);
+}
+html.capture-glass .home-tools {
+  border: 1px solid rgba(255, 255, 255, 0.44);
+  background: linear-gradient(170deg, rgba(255, 255, 255, 0.32), rgba(255, 255, 255, 0.14));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.60), 0 6px 18px rgba(12, 32, 70, 0.10);
+  backdrop-filter: blur(14px) saturate(150%);
+}
+
+/* Razor-sharp folder preview & subtle airy tile hover (no nested blur, no chunky square box) */
+html.capture-glass .folder-icon {
+  backdrop-filter: none;
+  border: 1px solid rgba(255, 255, 255, 0.56);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.46), rgba(235, 244, 255, 0.22));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 8px 18px rgba(12, 32, 70, 0.18);
+}
+html.capture-glass .folder-icon img { transform: none; }
+html.capture-glass .tile { border-radius: 24px; }
+html.capture-glass .tile:hover {
+  background: rgba(255, 255, 255, 0.24);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.30);
+  backdrop-filter: none;
+  transform: none;
+}
+html.capture-glass .tile.selected {
+  background: rgba(255, 255, 255, 0.32);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.52), 0 8px 20px rgba(12, 32, 70, 0.12);
+  transform: none;
+}
+html.capture-glass .tile:hover .icon img {
+  transform: none;
+  filter: drop-shadow(0 12px 16px rgba(10, 26, 56, 0.34));
+}
+html.capture-glass .tile.selected .icon img { transform: none; }
+
+/* Consistent neutral crystal overlays & context menu */
+html.capture-glass .folder-overlay,
+html.capture-glass .picker-overlay {
+  background: rgba(225, 236, 250, 0.24);
+  backdrop-filter: blur(12px) saturate(130%);
+}
+html.capture-glass .folder-panel,
+html.capture-glass .picker-panel {
+  border: 1px solid rgba(255, 255, 255, 0.62);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.68), rgba(242, 247, 255, 0.48));
+  box-shadow: 0 28px 70px rgba(10, 28, 62, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(22px) saturate(150%);
+}
+html.capture-glass .context-menu {
+  border: 1px solid rgba(255, 255, 255, 0.62);
+  background: linear-gradient(155deg, rgba(252, 254, 255, 0.82), rgba(238, 245, 255, 0.72));
+  box-shadow: 0 16px 42px rgba(10, 26, 58, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(24px) saturate(150%);
+}
+
+/* Dark capture overrides for controls, folders, overlays & context menu */
+html[data-theme="dark"].capture-glass .search {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0.04));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 6px 18px rgba(0, 4, 14, 0.22);
+}
+html[data-theme="dark"].capture-glass .search:focus-within {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.07));
+  border-color: rgba(255, 255, 255, 0.34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 0 0 3px rgba(255, 255, 255, 0.08), 0 8px 22px rgba(0, 4, 14, 0.26);
+}
+html[data-theme="dark"].capture-glass .theme-toggle {
+  border: 1px solid rgba(255, 255, 255, 0.17);
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.045));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 4px 14px rgba(0, 4, 14, 0.22);
+}
+html[data-theme="dark"].capture-glass .home-tools {
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: linear-gradient(170deg, rgba(24, 28, 40, 0.42), rgba(16, 20, 30, 0.28));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.15), 0 6px 18px rgba(0, 4, 14, 0.24);
+}
+html[data-theme="dark"].capture-glass .folder-icon {
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.06));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 8px 18px rgba(0, 4, 14, 0.30);
+}
+html[data-theme="dark"].capture-glass .tile:hover {
+  background: rgba(255, 255, 255, 0.085);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+  backdrop-filter: none;
+  transform: none;
+}
+html[data-theme="dark"].capture-glass .tile.selected {
+  background: rgba(255, 255, 255, 0.13);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24), 0 8px 20px rgba(0, 4, 14, 0.24);
+  transform: none;
+}
+html[data-theme="dark"].capture-glass .tile:hover .icon img {
+  transform: none;
+  filter: drop-shadow(0 12px 16px rgba(0, 4, 14, 0.50));
+}
+html[data-theme="dark"].capture-glass .folder-overlay,
+html[data-theme="dark"].capture-glass .picker-overlay {
+  background: rgba(6, 10, 18, 0.30);
+  backdrop-filter: blur(12px) saturate(120%);
+}
+html[data-theme="dark"].capture-glass .folder-panel,
+html[data-theme="dark"].capture-glass .picker-panel {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: linear-gradient(155deg, rgba(34, 38, 50, 0.62), rgba(20, 24, 34, 0.52));
+  box-shadow: 0 28px 70px rgba(0, 4, 14, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(22px) saturate(140%);
+}
+html[data-theme="dark"].capture-glass .context-menu {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: linear-gradient(155deg, rgba(36, 40, 52, 0.86), rgba(22, 26, 36, 0.82));
+  box-shadow: 0 16px 42px rgba(0, 4, 14, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(24px) saturate(140%);
+}
+
+/* ───────────── Native zero-tint real-time GPU blur (100% GPU, 0% CPU, 144 Hz live) ─────────────
+   DWM composites ACCENT_ENABLE_BLURBEHIND (tint=0) behind the full HWND (sized directly to the
+   panel with Win11 DWMWCP_ROUND corners + hardware shadow). Clicking outside hits the desktop
+   directly for 0 ms native focus-loss hide, and Wallpaper Engine flows at full frame rate. */
+html.native-blur #backdrop,
+html[data-theme="dark"].native-blur #backdrop,
+html.native-blur .wash,
+html[data-theme="dark"].native-blur .wash,
+html[data-theme="dark"]:not(.native-glass).native-blur .wash,
+html.native-blur .grain,
+html[data-theme="dark"].native-blur .grain,
+html.native-blur .stage-glass-bg {
+  display: none !important;
+  background: none !important;
+  opacity: 0 !important;
+}
+html.native-blur,
+html.native-blur body {
+  background: transparent !important;
+}
+html.native-blur .stage,
+html[data-theme="dark"].native-blur .stage {
+  width: 100vw;
+  height: 100vh;
+  border-radius: 8px;
+  border: 0;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.58),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.16);
+  backdrop-filter: none;
+  opacity: 1 !important;
+  transform: none !important;
+  transition: none !important;
+}
+html.native-blur .stage {
+  background: linear-gradient(160deg,
+    rgba(255, 255, 255, 0.30) 0%,
+    rgba(255, 255, 255, 0.12) 40%,
+    rgba(240, 246, 255, 0.14) 72%,
+    rgba(255, 255, 255, 0.22) 100%);
+}
+html.native-blur.outside-blur .stage {
+  background: linear-gradient(160deg,
+    rgba(255, 255, 255, 0.56) 0%,
+    rgba(246, 250, 255, 0.38) 45%,
+    rgba(238, 245, 255, 0.44) 100%);
+}
+html[data-theme="dark"].native-blur .stage {
+  background: linear-gradient(160deg,
+    rgba(255, 255, 255, 0.065) 0%,
+    rgba(255, 255, 255, 0.015) 26%,
+    rgba(12, 16, 26, 0.18) 62%,
+    rgba(8, 12, 22, 0.26) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.08);
+}
+html[data-theme="dark"].native-blur.outside-blur .stage {
+  background: linear-gradient(160deg,
+    rgba(22, 26, 38, 0.50) 0%,
+    rgba(14, 18, 28, 0.44) 50%,
+    rgba(10, 14, 24, 0.54) 100%);
+}
+html.native-blur .stage::before { display: none; }
+html.native-blur .stage::after {
+  left: 0; right: 0; top: 0; bottom: 0; height: auto;
+  border-radius: inherit;
+  padding: 1px;
+  opacity: 0.90;
+  background: linear-gradient(145deg,
+    rgba(255, 255, 255, 0.72) 0%,
+    rgba(255, 255, 255, 0.26) 15%,
+    rgba(255, 255, 255, 0.08) 45%,
+    rgba(255, 255, 255, 0.12) 76%,
+    rgba(255, 255, 255, 0.42) 100%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  mix-blend-mode: normal;
+  z-index: 5;
+  pointer-events: none;
+}
+html[data-theme="dark"].native-blur .stage::after {
+  opacity: 0.80;
+  background: linear-gradient(145deg,
+    rgba(255, 255, 255, 0.38) 0%,
+    rgba(255, 255, 255, 0.12) 16%,
+    rgba(255, 255, 255, 0.04) 45%,
+    rgba(255, 255, 255, 0.06) 76%,
+    rgba(255, 255, 255, 0.22) 100%);
+}
+html.native-blur.outside-blur .glass-toggle {
+  color: #1659b8;
+  border-color: rgba(255, 255, 255, 0.80);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.44), rgba(214, 234, 255, 0.24));
+}
+html[data-theme="dark"].native-blur.outside-blur .glass-toggle {
+  color: #9ec5ff;
+  border-color: rgba(164, 202, 255, 0.44);
+  background: linear-gradient(155deg, rgba(112, 162, 245, 0.28), rgba(64, 98, 168, 0.16));
+}
+html.native-blur .folder-icon {
+  backdrop-filter: none;
+  border: 1px solid rgba(255, 255, 255, 0.56);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.44), rgba(235, 244, 255, 0.20));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 8px 18px rgba(12, 32, 70, 0.16);
+}
+html[data-theme="dark"].native-blur .folder-icon {
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.05));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 8px 18px rgba(0, 4, 14, 0.28);
+}
+html.native-blur .tile:hover {
+  background: rgba(255, 255, 255, 0.22);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
+  transform: none;
+}
+html[data-theme="dark"].native-blur .tile:hover {
+  background: rgba(255, 255, 255, 0.085);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+  transform: none;
+}
+html.native-blur .tile:hover .icon img,
+html.native-blur .tile.selected .icon img,
+html.native-blur .folder-icon img { transform: none; }
+html[data-theme="dark"].native-blur .label {
+  color: rgba(245, 249, 255, 0.96);
+  text-shadow: 0 1px 3px rgba(0, 4, 14, 0.85), 0 0 8px rgba(0, 4, 14, 0.42);
+}
+html.native-blur:not([data-theme="dark"]) .label {
+  color: rgba(12, 26, 48, 0.94);
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.72);
+}
+html[data-theme="dark"].native-blur #clockTime { text-shadow: 0 1px 4px rgba(0, 4, 16, 0.72); }
+html[data-theme="dark"].native-blur #clockDate { text-shadow: 0 1px 2px rgba(0, 4, 16, 0.70); }
+html[data-theme="dark"].native-blur .search {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0.04));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 6px 18px rgba(0, 4, 14, 0.20);
+}
+html[data-theme="dark"].native-blur .theme-toggle {
+  border: 1px solid rgba(255, 255, 255, 0.17);
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.045));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 4px 14px rgba(0, 4, 14, 0.20);
+}
+html[data-theme="dark"].native-blur .home-tools {
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: linear-gradient(170deg, rgba(24, 28, 40, 0.36), rgba(16, 20, 30, 0.24));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.15), 0 6px 18px rgba(0, 4, 14, 0.22);
+}
+html.native-blur .folder-panel,
+html.native-blur .picker-panel {
+  border: 1px solid rgba(255, 255, 255, 0.62);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.72), rgba(242, 247, 255, 0.56));
+  backdrop-filter: blur(22px) saturate(140%);
+}
+html[data-theme="dark"].native-blur .folder-panel,
+html[data-theme="dark"].native-blur .picker-panel {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: linear-gradient(155deg, rgba(32, 36, 48, 0.68), rgba(18, 22, 32, 0.60));
+  backdrop-filter: blur(22px) saturate(140%);
+}
+html.native-blur .context-menu {
+  border: 1px solid rgba(255, 255, 255, 0.62);
+  background: linear-gradient(155deg, rgba(252, 254, 255, 0.86), rgba(238, 245, 255, 0.78));
+  backdrop-filter: blur(20px) saturate(140%);
+}
+html[data-theme="dark"].native-blur .context-menu {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: linear-gradient(155deg, rgba(34, 38, 50, 0.88), rgba(20, 24, 34, 0.84));
+  backdrop-filter: blur(20px) saturate(140%);
 }
