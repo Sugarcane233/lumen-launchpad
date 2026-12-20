@@ -17,6 +17,7 @@
     getLayout: () => invoke('get_layout'),
     getSurfaceMode: () => invoke('get_surface_mode'),
     setGlassSurface: (enabled) => invoke('set_glass_surface', { enabled }),
+    setGlassLook: (look) => invoke('set_glass_look', look),
     saveLayout: (layout) => invoke('save_layout', { layout }),
     launch: (appId) => invoke('launch', { appId }),
     revealApp: (appId) => invoke('reveal_app', { appId }),

@@ -4,4 +4,9 @@
 
 # Local handoff / machine-specific notes (not for publication)
 HANDOFF.md
+HANDOFF-*.md
 *.log
+
+# Local diagnostics, scratch probes and preview harness (not for publication)
+/tools/
+/ui/_preview*

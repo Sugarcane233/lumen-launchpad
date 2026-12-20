@@ -17,9 +17,25 @@ base64 = "0.22"
 window-vibrancy = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
+[target.'cfg(windows)'.dependencies]
+# HyperGlass engine vendored from lumen-bar-native (RustyFiles rf-glass, MIT):
+# real D3D11/DirectComposition refraction glass, replaces the flat DWM acrylic.
+rf-glass = { path = "vendor/rf-glass" }
+log = "0.4"
+# ITaskbarList: drop the Explorer taskbar button while the drawer is parked off-screen,
+# without clearing WS_VISIBLE (RustyFiles' dock uses EnumWindows, not ITaskbarList).
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_System_Com"] }
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+# Vendored tao 0.38.0: strip native caption/frame bits from the *initial*
+# CreateWindowExW style of undecorated windows (see vendor/tao/src/platform_impl/
+# windows/window_state.rs, to_window_styles). Fixes the ghost "Lumen Launchpad"
+# title bar DWM keeps painting over the liquid-glass panel.
+[patch.crates-io]
+tao = { path = "vendor/tao" }
 
 [profile.release]
 opt-level = "s"

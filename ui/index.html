@@ -127,6 +127,33 @@
           <span class="settings-current" id="settingsCurrent">当前：午夜蓝</span>
         </div>
         <div class="theme-grid" id="themeGrid" role="radiogroup" aria-label="选择外观主题"></div>
+        <div class="glass-tuning" id="glassTuning" hidden>
+          <div class="settings-label glass-tuning-head">
+            <span>液态玻璃调节</span>
+            <button class="ghost-btn glass-reset" id="btnGlassReset" type="button" title="恢复默认玻璃质感">重置</button>
+          </div>
+          <div class="glass-slider">
+            <label for="glassFrost">霜化模糊</label>
+            <input type="range" id="glassFrost" min="0" max="100" step="1" value="52">
+            <output for="glassFrost" id="glassFrostVal">52</output>
+          </div>
+          <div class="glass-slider">
+            <label for="glassRefraction">边缘折射</label>
+            <input type="range" id="glassRefraction" min="0" max="100" step="1" value="67">
+            <output for="glassRefraction" id="glassRefractionVal">67</output>
+          </div>
+          <div class="glass-slider">
+            <label for="glassTint">色调浓度</label>
+            <input type="range" id="glassTint" min="0" max="100" step="1" value="50">
+            <output for="glassTint" id="glassTintVal">50</output>
+          </div>
+          <div class="glass-slider">
+            <label for="glassSaturation">色彩饱和</label>
+            <input type="range" id="glassSaturation" min="0" max="100" step="1" value="62">
+            <output for="glassSaturation" id="glassSaturationVal">62</output>
+          </div>
+          <p class="glass-tuning-hint">霜化越低越通透、越高越朦胧；拖动即时预览，自动保存。</p>
+        </div>
       </section>
     </div>
   </main>

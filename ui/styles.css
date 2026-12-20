@@ -114,7 +114,8 @@ body.visible .stage {
 }
 /* With the OS acrylic behind us, keep the stage lighter so wallpaper colour shows through. */
 html.native-glass .stage {
-  background: linear-gradient(152deg, rgba(255, 255, 255, 0.20) 0%, rgba(240, 247, 255, 0.08) 36%, rgba(214, 233, 255, 0.045) 68%, rgba(250, 252, 255, 0.13) 100%);
+  background: linear-gradient(152deg, rgba(255, 255, 255, 0.07) 0%, rgba(240, 247, 255, 0.03) 36%, rgba(214, 233, 255, 0.02) 68%, rgba(250, 252, 255, 0.05) 100%);
+  border-color: rgba(255, 255, 255, 0.38);
 }
 .stage::before {
   content: "";
@@ -125,6 +126,9 @@ html.native-glass .stage {
   background: radial-gradient(600px circle at var(--mx, 28%) var(--my, 8%), rgba(255, 255, 255, 0.22), transparent 64%);
   opacity: 0.9;
   transition: opacity 0.3s ease;
+}
+html.native-glass .stage::before {
+  background: radial-gradient(600px circle at var(--mx, 28%) var(--my, 8%), rgba(255, 255, 255, 0.09), transparent 64%);
 }
 .stage::after {
   content: "";
@@ -524,15 +528,15 @@ html.native-glass .stage {
 .folder-overlay.drop-out { background: rgba(192, 219, 250, 0.34); }
 @keyframes overlay-in { from { opacity: 0; } to { opacity: 1; } }
 .folder-panel {
-  width: min(1320px, 92%);
-  height: min(760px, 88%);
-  min-height: 360px;
-  max-height: 88%;
-  padding: 24px 34px 18px;
+  width: min(860px, 76%);
+  height: min(540px, 70%);
+  min-height: 300px;
+  max-height: 78%;
+  padding: 20px 26px 14px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  border-radius: 34px;
+  gap: 14px;
+  border-radius: 28px;
   border: 1.5px solid rgba(255, 255, 255, 0.78);
   background: linear-gradient(150deg, rgba(255, 255, 255, 0.78) 0%, rgba(243, 249, 255, 0.62) 42%, rgba(228, 241, 255, 0.52) 72%, rgba(252, 253, 255, 0.68) 100%);
   box-shadow: 0 40px 90px rgba(10, 34, 76, 0.28), inset 0 1.5px 0 rgba(255, 255, 255, 0.94), inset 0 -1px 0 rgba(255, 255, 255, 0.34);
@@ -614,8 +618,8 @@ html.native-glass .stage {
   flex: 1 1 0;
   min-height: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
-  grid-auto-rows: clamp(124px, 17.2vh, 142px);
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  grid-auto-rows: clamp(108px, 15vh, 124px);
   align-content: start;
   gap: 8px 10px;
   overflow-y: auto;
@@ -623,8 +627,8 @@ html.native-glass .stage {
   padding: 4px 8px 6px 4px;
 }
 .folder-grid .tile { border-radius: 22px; gap: 9px; padding: 10px 4px 8px; }
-.folder-grid .icon { width: clamp(68px, 4.8vw, 84px); height: clamp(68px, 4.8vw, 84px); }
-.folder-grid .label { font-size: 13px; }
+.folder-grid .icon { width: clamp(58px, 4.2vw, 72px); height: clamp(58px, 4.2vw, 72px); }
+.folder-grid .label { font-size: 12.5px; }
 .folder-empty { flex: 1; display: flex; align-items: center; justify-content: center; font-size: 13px; color: var(--ink-soft); padding: 22px 10px 10px; text-align: center; }
 .folder-foot { text-align: center; font-size: 11px; letter-spacing: 0.2px; color: var(--ink-faint); padding-top: 2px; }
 
@@ -762,11 +766,11 @@ html.native-glass .stage {
   .page.search-page .tiles { grid-auto-rows: 118px; }
   .home-tools { bottom: 11px; padding: 4px 6px 4px 12px; }
   .tiles.layout-grid { padding-bottom: 30px; }
-  .folder-panel { height: min(680px, 90%); gap: 13px; padding: 17px 28px 13px; }
+  .folder-panel { height: min(500px, 84%); gap: 12px; padding: 15px 22px 12px; }
   .folder-head { min-height: 34px; }
   .folder-name { font-size: 17px; }
-  .folder-grid { grid-auto-rows: clamp(114px, 17vh, 130px); gap: 6px 8px; }
-  .folder-grid .icon { width: clamp(62px, 8.5vh, 76px); height: clamp(62px, 8.5vh, 76px); }
+  .folder-grid { grid-auto-rows: clamp(102px, 15vh, 118px); gap: 6px 8px; }
+  .folder-grid .icon { width: clamp(56px, 7.6vh, 68px); height: clamp(56px, 7.6vh, 68px); }
   .folder-grid .label { font-size: 12px; }
 }
 @media (max-width: 1280px) {

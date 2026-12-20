@@ -46,6 +46,16 @@
     btnCloseSettings: $('btnCloseSettings'),
     settingsCurrent: $('settingsCurrent'),
     themeGrid: $('themeGrid'),
+    glassTuning: $('glassTuning'),
+    btnGlassReset: $('btnGlassReset'),
+    glassFrost: $('glassFrost'),
+    glassFrostVal: $('glassFrostVal'),
+    glassRefraction: $('glassRefraction'),
+    glassRefractionVal: $('glassRefractionVal'),
+    glassTint: $('glassTint'),
+    glassTintVal: $('glassTintVal'),
+    glassSaturation: $('glassSaturation'),
+    glassSaturationVal: $('glassSaturationVal'),
     contextMenu: $('contextMenu')
   };
 
@@ -68,7 +78,8 @@
     toastTimer: null,
     themeId: 'midnight',
     appliedTheme: null,
-    contextMenu: null
+    contextMenu: null,
+    glassLook: { frost: 24, tint: 34, refraction: 67, saturation: 62 }
   };
 
   const nameCollator = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' });
@@ -76,6 +87,16 @@
   const RECENT_KEY = 'lumen.recent.v1';
   const THEME_KEY = 'lumen.theme.preset.v1';
   const LEGACY_THEME_KEY = 'lumen.theme.v1';
+  // v3: dark smoked glass matching lumen-bar-native's approved look (frost 24 /
+  // tint 34 on the dark material). Drops the earlier light/clear saved looks.
+  const GLASS_LOOK_KEY = 'lumen.glass.look.v3';
+  const DEFAULT_GLASS_LOOK = { frost: 24, tint: 34, refraction: 67, saturation: 62 };
+  const GLASS_LOOK_FIELDS = [
+    { key: 'frost', input: 'glassFrost', out: 'glassFrostVal' },
+    { key: 'refraction', input: 'glassRefraction', out: 'glassRefractionVal' },
+    { key: 'tint', input: 'glassTint', out: 'glassTintVal' },
+    { key: 'saturation', input: 'glassSaturation', out: 'glassSaturationVal' }
+  ];
   let uidSeq = 0;
 
   /* ─────────────── pinyin search keys ─────────────── */
@@ -188,6 +209,70 @@
     return DEFAULT_THEME;
   }
 
+  /* ─────────────── liquid-glass tuning ─────────────── */
+  function readGlassLook() {
+    try {
+      const raw = localStorage.getItem(GLASS_LOOK_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const look = {};
+        for (const f of GLASS_LOOK_FIELDS) {
+          const v = Number(parsed[f.key]);
+          look[f.key] = Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : DEFAULT_GLASS_LOOK[f.key];
+        }
+        return look;
+      }
+    } catch (_) {}
+    return { ...DEFAULT_GLASS_LOOK };
+  }
+
+  let glassLookRaf = 0;
+  function pushGlassLook() {
+    if (typeof window.lumen.setGlassLook !== 'function') return;
+    const look = state.glassLook;
+    try {
+      const p = window.lumen.setGlassLook({ frost: look.frost, tint: look.tint, refraction: look.refraction, saturation: look.saturation });
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (_) {}
+  }
+  function scheduleGlassLook() {
+    if (glassLookRaf) return;
+    glassLookRaf = requestAnimationFrame(() => { glassLookRaf = 0; pushGlassLook(); });
+  }
+  function saveGlassLook() {
+    try { localStorage.setItem(GLASS_LOOK_KEY, JSON.stringify(state.glassLook)); } catch (_) {}
+  }
+  function syncGlassTuningUI() {
+    for (const f of GLASS_LOOK_FIELDS) {
+      const input = el[f.input];
+      const out = el[f.out];
+      if (input) input.value = String(state.glassLook[f.key]);
+      if (out) out.textContent = String(state.glassLook[f.key]);
+    }
+  }
+  function buildGlassTuning() {
+    if (!el.glassTuning) return;
+    for (const f of GLASS_LOOK_FIELDS) {
+      const input = el[f.input];
+      const out = el[f.out];
+      if (!input) continue;
+      input.addEventListener('input', () => {
+        const v = Math.max(0, Math.min(100, Math.round(Number(input.value) || 0)));
+        state.glassLook[f.key] = v;
+        if (out) out.textContent = String(v);
+        saveGlassLook();
+        scheduleGlassLook();
+      });
+    }
+    if (el.btnGlassReset) el.btnGlassReset.addEventListener('click', () => {
+      state.glassLook = { ...DEFAULT_GLASS_LOOK };
+      syncGlassTuningUI();
+      saveGlassLook();
+      pushGlassLook();
+    });
+    syncGlassTuningUI();
+  }
+
   function syncGlassSurface(enabled) {
     const html = document.documentElement;
     if (typeof window.lumen.setGlassSurface !== 'function') return;
@@ -198,6 +283,7 @@
         const active = Boolean(ok) && enabled;
         html.classList.toggle('native-liquid', active);
         html.dataset.surface = active ? 'native-liquid' : 'css';
+        if (active) pushGlassLook();
       }).catch(() => {
         if (seq !== liquidSurfaceSeq) return;
         html.classList.remove('native-liquid');
@@ -234,6 +320,10 @@
       } catch (_) {}
     }
     syncGlassSurface(theme.id === 'glass');
+    if (el.glassTuning) {
+      el.glassTuning.hidden = theme.id !== 'glass';
+      if (theme.id === 'glass') syncGlassTuningUI();
+    }
   }
 
   function setTheme(id) {
@@ -1538,6 +1628,8 @@
   if (typeof window.lumen.onLayout === 'function') window.lumen.onLayout((layout) => setLayout(layout));
   buildThemeGallery();
   state.themeId = readSavedTheme();
+  state.glassLook = readGlassLook();
+  buildGlassTuning();
   applyTheme();
 
   if (typeof window.lumen.setGlassSurface !== 'function' && typeof window.lumen.getSurfaceMode === 'function') {

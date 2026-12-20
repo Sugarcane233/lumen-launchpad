@@ -45,6 +45,20 @@ static SHOW_GEN: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// True while the drawer is on screen (visible and not parked as minimized).
 static PANEL_SHOWN: AtomicBool = AtomicBool::new(false);
+/// True while the drawer is parked off-screen: closed to the eye, but still a live, visible
+/// task window so RustyFiles' dock keeps it "running" and a click is an instant Raise.
+static PARKED: AtomicBool = AtomicBool::new(false);
+// rf-glass pane day/night, kept in sync with the active CSS theme scheme. The
+// engine's dark material is near-clear (low tint, 0.80 luma) so a dark theme
+// reads as smoked glass over the wallpaper instead of a bright light pane.
+static GLASS_DARK: AtomicBool = AtomicBool::new(true);
+/// Process start instant; the parked-watchdog ignores Raise signals for a short grace so the
+/// foreground a fresh launch naturally holds cannot summon the --hidden drawer by itself.
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+
+fn past_startup_grace() -> bool {
+    PROCESS_START.get().map(|t| t.elapsed() >= Duration::from_millis(1000)).unwrap_or(true)
+}
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -56,6 +70,19 @@ fn log_line(message: impl AsRef<str>) {
         let _ = writeln!(f, "[{}] {}", now_secs(), message.as_ref());
     }
 }
+
+// rf-glass reports through the `log` crate; route it into lumen-rs.log so a
+// failed attach (shader compile, capture permission, DComp) is diagnosable.
+#[cfg(target_os = "windows")]
+struct GlassLogger;
+#[cfg(target_os = "windows")]
+impl log::Log for GlassLogger {
+    fn enabled(&self, _metadata: &log::Metadata) -> bool { true }
+    fn log(&self, record: &log::Record) { log_line(format!("rf-glass: {}", record.args())); }
+    fn flush(&self) {}
+}
+#[cfg(target_os = "windows")]
+static GLASS_LOGGER: GlassLogger = GlassLogger;
 
 fn shown_ago() -> Option<Duration> {
     SHOWN_AT.get()
@@ -338,7 +365,24 @@ fn set_glass_surface(enabled: bool, app: AppHandle, state: State<'_, AppState>) 
             fit_window_to_preset(&win, true);
             apply_liquid_region(&win, true);
             strip_native_caption(&win);
-            let ok = set_native_backdrop(&win, true);
+            let mut ok = set_native_backdrop(&win, true);
+            if ok {
+                // attach_with only means "starting"; wait briefly for the engine's
+                // first presented frame. A failed engine leaves the window fully
+                // transparent, so fall back to the CSS surface instead.
+                let hwnd = win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+                for _ in 0..60 {
+                    match rf_glass::state(hwnd) {
+                        rf_glass::GlassState::Running => break,
+                        rf_glass::GlassState::Failed(reason) => {
+                            log_line(format!("native-backdrop: rf-glass failed: {reason}"));
+                            ok = false;
+                            break;
+                        }
+                        _ => thread::sleep(Duration::from_millis(50)),
+                    }
+                }
+            }
             if ok {
                 if let Ok(mut inner) = state.inner.lock() {
                     inner.native_glass = true;
@@ -362,6 +406,25 @@ fn set_glass_surface(enabled: bool, app: AppHandle, state: State<'_, AppState>) 
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (enabled, win, state);
+        false
+    }
+}
+
+/// Live tuning of the liquid-glass optics (settings sliders). Process-wide: the
+/// engine redraws every attached glass window on the next frame. Each value is
+/// 0..=100; the engine clamps and treats NaN as the shipped default.
+#[tauri::command]
+fn set_glass_look(frost: f32, tint: f32, refraction: f32, saturation: f32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let params = rf_glass::LookParams { frost, tint, refraction, saturation }.clamped();
+        rf_glass::set_look(params);
+        log_line(format!("glass-look: frost={:.0} tint={:.0} refraction={:.0} saturation={:.0}", params.frost, params.tint, params.refraction, params.saturation));
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (frost, tint, refraction, saturation);
         false
     }
 }
@@ -505,9 +568,23 @@ fn get_system_theme() -> String { system_theme() }
 
 #[tauri::command]
 fn set_theme(app: AppHandle, theme: String) {
+    let dark = theme == "dark";
+    GLASS_DARK.store(dark, Ordering::Relaxed);
     if let Some(win) = app.get_webview_window("main") {
-        let t = if theme == "dark" { tauri::Theme::Dark } else { tauri::Theme::Light };
+        let t = if dark { tauri::Theme::Dark } else { tauri::Theme::Light };
         let _ = win.set_theme(Some(t));
+        // Flip the live rf-glass pane too, so switching theme re-tints the
+        // engine backdrop without a detach/reattach cycle.
+        #[cfg(target_os = "windows")]
+        {
+            let native = app.state::<AppState>().inner.lock().map(|i| i.native_glass).unwrap_or(false);
+            if native {
+                if let Ok(h) = win.hwnd() {
+                    rf_glass::set_dark(h.0 as isize, dark);
+                    log_line(format!("native-backdrop: set_dark -> {dark}"));
+                }
+            }
+        }
     }
 }
 
@@ -651,22 +728,115 @@ fn spawn_layout_watcher(app: AppHandle) {
 // no-op) while its pending start feedback kept the dot flashing for seconds.
 
 fn panel_on_screen(win: &tauri::WebviewWindow) -> bool {
-    win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false)
+    win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false) && !PARKED.load(Ordering::SeqCst)
 }
 
-// A hidden (WS_VISIBLE off) window is absent from the shell task list: the dock would answer
-// the first click with Start and spawn a second instance instead of restoring this one.
-// --hidden therefore starts the resident window MINIMIZED, which the dock keeps as a running
-// app (`is_helper` deliberately never drops a minimized window).
+// Closing parks the drawer OFF-SCREEN instead of minimizing or hiding it. The window keeps
+// WS_VISIBLE + WS_EX_APPWINDOW, so RustyFiles' EnumWindows task list still lists it as a
+// running app and a dock click is `Raise` -> `bring_to_front` (never `Start`, so the dot
+// never flashes). A truly hidden window (WS_VISIBLE off) drops out of that list: the dock
+// spawns a second instance whose single-instance forward exits at once -> 5s flashing dot.
+// The Explorer taskbar button is removed separately via ITaskbarList::DeleteTab (the dock
+// does not use ITaskbarList), so the drawer vanishes completely while staying dock-live.
+#[cfg(target_os = "windows")]
+const PARK_X: i32 = -32000;
+#[cfg(target_os = "windows")]
+const PARK_Y: i32 = -32000;
+
+#[cfg(target_os = "windows")]
+fn park_offscreen(win: &tauri::WebviewWindow) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+    // SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW (keep z-order change: send to bottom).
+    const FLAGS: u32 = 0x0001 | 0x0010 | 0x0080;
+    // HWND_BOTTOM: park at the very bottom of the Z order. The dock's bring_to_front
+    // fallback (when Windows refuses the foreground) raises the window to the TOP of the
+    // Z order with SWP_NOMOVE — it never moves it back on-screen. Parking at the bottom
+    // makes "top of Z" a clean, false-positive-free signal that a Raise happened.
+    const HWND_BOTTOM: isize = 1;
+    let Ok(h) = win.hwnd() else { return };
+    unsafe { SetWindowPos(h.0 as isize, HWND_BOTTOM, PARK_X, PARK_Y, 0, 0, FLAGS); }
+}
+
+// True when no window sits above this one in the Z order (it is the top window). The dock's
+// bring_to_front fallback ends with BringWindowToTop / SetWindowPos(HWND_TOPMOST), which puts
+// the parked drawer here even when the foreground was refused. Combined with the foreground
+// check this catches every Raise outcome.
+#[cfg(target_os = "windows")]
+fn window_is_top_of_z(win: &tauri::WebviewWindow) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindow(hwnd: isize, cmd: u32) -> isize;
+    }
+    const GW_HWNDPREV: u32 = 3;
+    let Ok(h) = win.hwnd() else { return false };
+    unsafe { GetWindow(h.0 as isize, GW_HWNDPREV) == 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn window_is_top_of_z(_win: &tauri::WebviewWindow) -> bool {
+    false
+}
+
+// Add/remove the Explorer taskbar button without touching WS_VISIBLE. The dock's task list
+// is EnumWindows-based (tasklist::style_is_task), independent of ITaskbarList, so deleting
+// the tab hides the drawer from the taskbar while the dock still tracks it as running.
+#[cfg(target_os = "windows")]
+fn taskbar_tab(win: &tauri::WebviewWindow, present: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+    let Ok(h) = win.hwnd() else { return };
+    let hwnd = HWND(h.0 as *mut core::ffi::c_void);
+    unsafe {
+        // S_OK and S_FALSE both take a reference we must release; RPC_E_CHANGED_MODE takes none.
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        if let Ok(list) = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER) {
+            let _ = list.HrInit();
+            let _ = if present { list.AddTab(hwnd) } else { list.DeleteTab(hwnd) };
+        }
+        if initialized { CoUninitialize(); }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn taskbar_tab(_win: &tauri::WebviewWindow, _present: bool) {}
+
+// True only when this HWND is the actual foreground window. The parked drawer is shown
+// no-activate, so startup resize/focus settling must NOT be mistaken for a dock Raise:
+// only a genuine foreground activation (dock bring_to_front, Alt+Tab) may snap it back.
+#[cfg(target_os = "windows")]
+fn window_is_foreground(win: &tauri::WebviewWindow) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> isize;
+    }
+    let Ok(h) = win.hwnd() else { return false };
+    unsafe { GetForegroundWindow() == h.0 as isize }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn window_is_foreground(win: &tauri::WebviewWindow) -> bool {
+    win.is_focused().unwrap_or(false)
+}
+
+// --hidden autostart: become a visible task window (so the dock lists the resident app),
+// then park off-screen and drop the taskbar button. No minimize gesture, no flash on click.
 #[cfg(target_os = "windows")]
 fn start_minimized(win: &tauri::WebviewWindow) {
     #[link(name = "user32")]
     extern "system" {
         fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
     }
-    const SW_SHOWMINIMIZED: i32 = 2;
+    const SW_SHOWNOACTIVATE: i32 = 4;
     let Ok(h) = win.hwnd() else { return };
-    unsafe { ShowWindowAsync(h.0 as isize, SW_SHOWMINIMIZED); }
+    unsafe { ShowWindowAsync(h.0 as isize, SW_SHOWNOACTIVATE); }
+    let _ = win.set_always_on_top(false);
+    park_offscreen(win);
+    taskbar_tab(win, false);
+    PARKED.store(true, Ordering::SeqCst);
 }
 
 // Per-window only: drop the minimize/restore transitions for the drawer so parking and
@@ -801,13 +971,16 @@ fn mark_panel_hidden(app: &AppHandle) {
     }
     if PANEL_SHOWN.swap(false, Ordering::SeqCst) {
         let _ = app.emit("lp:visibility", false);
-        log_line("window hidden (minimized)");
+        log_line("window hidden (parked off-screen)");
     }
 }
 
 fn show_window(app: &AppHandle) {
     let Some(win) = app.get_webview_window("main") else { return };
     if QUITTING.load(Ordering::SeqCst) { return; }
+    PARKED.store(false, Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    taskbar_tab(&win, true);
     let on_screen = panel_on_screen(&win);
     let minimized = win.is_minimized().unwrap_or(false);
     #[cfg(target_os = "windows")]
@@ -825,6 +998,11 @@ fn show_window(app: &AppHandle) {
     let _ = win.show();
     let _ = win.set_always_on_top(true);
     let _ = win.set_focus();
+    // Grab the foreground synchronously via AttachThreadInput. The watchdog summons the drawer
+    // from a background thread that holds no foreground rights; tauri's set_focus alone loses to
+    // the foreground lock, focus never sticks, and blur-hide immediately re-parks it (oscillation).
+    #[cfg(target_os = "windows")]
+    force_foreground(&win);
     // mark_panel_shown reconciles the preset geometry and re-applies native liquid
     // only after the HWND is restored and visible.
     mark_panel_shown(app, &win, if on_screen { "focus" } else { "show" });
@@ -845,6 +1023,31 @@ fn hide_window(app: &AppHandle) -> bool {
     }
     #[cfg(target_os = "windows")]
     disable_window_transitions(&win, true);
+    #[cfg(target_os = "windows")]
+    {
+        // Drop topmost before parking so HWND_BOTTOM truly sits below every window; a parked
+        // topmost window would otherwise read as "top of z" and re-trigger the watchdog.
+        let _ = win.set_always_on_top(false);
+        park_offscreen(&win);
+        taskbar_tab(&win, false);
+        PARKED.store(true, Ordering::SeqCst);
+        // Parking uses SWP_NOACTIVATE, so the HWND keeps the foreground it had. On the
+        // toggle/Esc/hotkey close paths the drawer is still foreground; hand focus back to the
+        // desktop so the parked-watchdog does not instantly re-show it. On a blur close the
+        // foreground already belongs to the clicked window, so this is skipped.
+        if window_is_foreground(&win) {
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetShellWindow() -> isize;
+                fn SetForegroundWindow(hwnd: isize) -> i32;
+            }
+            unsafe {
+                let shell = GetShellWindow();
+                if shell != 0 { SetForegroundWindow(shell); }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
     let _ = win.minimize();
     mark_panel_hidden(app);
     #[cfg(target_os = "windows")]
@@ -907,27 +1110,37 @@ fn force_foreground(win: &tauri::WebviewWindow) {
     }
 }
 
-// ── Native Windows 11 Acrylic (liquid-glass preset only) ──────────────────────
-// window-vibrancy 0.8 uses DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE,
-// DWMSBT_TRANSIENTWINDOW) on 22H2+. DWM owns the blur, tint, noise and composition;
-// no SetWindowCompositionAttribute accent and no CSS backdrop-filter are involved.
+// ── Native liquid glass (rf-glass / HyperGlass engine, liquid preset only) ────
+// Real D3D11 + DirectComposition refraction glass vendored from lumen-bar-native
+// (the engine behind the Lumen Bar look the owner approved). It paints a rounded,
+// refractive backdrop under the WebView; the CSS keeps only translucent fills on
+// top. attach_with is idempotent for an already attached HWND (it just updates the
+// options), so every re-show is cheap and the engine resumes after minimize.
 #[cfg(target_os = "windows")]
 fn set_native_backdrop(win: &tauri::WebviewWindow, enabled: bool) -> bool {
-    let result = if enabled {
-        window_vibrancy::apply_acrylic(win, Some((116, 164, 232, 128)))
-    } else {
-        window_vibrancy::clear_acrylic(win)
-    };
-    match result {
-        Ok(()) => {
-            log_line(format!("native-backdrop: {}", if enabled { "DWM Transient Acrylic (DWMWA_SYSTEMBACKDROP_TYPE=DWMSBT_TRANSIENTWINDOW)" } else { "cleared" }));
-            true
-        }
-        Err(err) => {
-            log_line(format!("native-backdrop: {} failed: {err}", if enabled { "apply acrylic" } else { "clear acrylic" }));
-            false
-        }
+    let hwnd = match win.hwnd() { Ok(h) => h.0 as isize, Err(_) => return false };
+    if !enabled {
+        rf_glass::detach(hwnd);
+        log_line("native-backdrop: rf-glass detached");
+        return true;
     }
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let opts = rf_glass::GlassOptions {
+        dark: GLASS_DARK.load(Ordering::Relaxed),
+        // No fixed pane tint: an explicit Some() here overrides the live tint
+        // slider entirely (engine.rs applies w.tint last). None lets the
+        // LookParams tint through, so the glass stays clear by default and
+        // the owner can tune the veil from the settings panel.
+        tint: None,
+        radius_px: Some((38.0 * scale) as f32),
+        // Cut the engine's own rounded corners to match the GDI window region.
+        cut_corners: true,
+        shape: None,
+        shadow: None,
+    };
+    let ok = rf_glass::attach_with(hwnd, opts);
+    log_line(format!("native-backdrop: rf-glass attach_with -> {ok}"));
+    ok
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -981,8 +1194,12 @@ fn fit_window_to_preset(win: &tauri::WebviewWindow, liquid: bool) {
     let Some(monitor) = win.current_monitor().ok().flatten().or_else(|| win.primary_monitor().ok().flatten()) else { return };
     let pos = monitor.position();
     let mon = monitor.size();
+    // While parked, keep the window OFF-SCREEN but still size it to the preset so the
+    // glass region/backdrop line up; only a real show (PARKED cleared) places it centred.
+    let parked = PARKED.load(Ordering::SeqCst);
     if !liquid {
-        let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
+        let (x, y) = if parked { (PARK_X, PARK_Y) } else { (pos.x, pos.y) };
+        let _ = win.set_position(PhysicalPosition::new(x, y));
         let _ = win.set_size(PhysicalSize::new(mon.width, mon.height));
         return;
     }
@@ -994,15 +1211,25 @@ fn fit_window_to_preset(win: &tauri::WebviewWindow, liquid: bool) {
     let panel_h = (872.0_f64.min(css_h * 0.91) * scale).round().max(240.0) as i32;
     let x = pos.x + ((mon.width as i32 - panel_w) / 2);
     let y = pos.y + ((mon.height as i32 - panel_h) / 2);
-    let _ = win.set_position(PhysicalPosition::new(x, y));
+    let (fx, fy) = if parked { (PARK_X, PARK_Y) } else { (x, y) };
+    let _ = win.set_position(PhysicalPosition::new(fx, fy));
     let _ = win.set_size(PhysicalSize::new(panel_w as u32, panel_h as u32));
-    log_line(format!("liquid-bounds: ({x},{y}) {panel_w}x{panel_h} scale={scale:.2}"));
+    log_line(format!("liquid-bounds: ({x},{y}) {panel_w}x{panel_h} scale={scale:.2} parked={parked}"));
 }
 
 #[cfg(not(target_os = "windows"))]
 fn fit_window_to_preset(_win: &tauri::WebviewWindow, _liquid: bool) {}
 
 fn main() {
+    // rf-glass reads this once when its capture thread starts; live refresh keeps
+    // the backdrop behind other windows from freezing (lesson from lumen-bar).
+    // Must happen before any engine thread exists.
+    #[cfg(target_os = "windows")]
+    {
+        std::env::set_var("RUSTYFILES_GLASS_BG_FPS", "0");
+        let _ = log::set_logger(&GLASS_LOGGER);
+        log::set_max_level(log::LevelFilter::Info);
+    }
     let dir = data_dir();
     SHOWN_AT.get_or_init(|| Mutex::new(None));
     LAST_BLUR_HIDE.get_or_init(|| Mutex::new(None));
@@ -1046,10 +1273,11 @@ fn main() {
         }))
         .plugin(shortcut_plugin)
         .manage(state)
-        .invoke_handler(tauri::generate_handler![get_apps, get_layout, get_surface_mode, set_glass_surface, save_layout, launch, reveal_app, run_as_admin, get_system_theme, set_theme, hide, refresh, quit])
+        .invoke_handler(tauri::generate_handler![get_apps, get_layout, get_surface_mode, set_glass_surface, set_glass_look, save_layout, launch, reveal_app, run_as_admin, get_system_theme, set_theme, hide, refresh, quit])
         .setup(move |app| {
             let handle = app.handle().clone();
             let win = app.get_webview_window("main").expect("main window missing");
+            let _ = PROCESS_START.get_or_init(Instant::now);
 
             // Load app library & layout only in the primary instance.
             {
@@ -1093,6 +1321,45 @@ fn main() {
                 if initial_hidden {
                     start_minimized(&win);
                 }
+            }
+
+            // Safety net: any foreground activation of the parked drawer (RustyFiles dock
+            // Raise -> bring_to_front, Alt+Tab, taskbar) must snap it back even if tao never
+            // emits Focused(true) for that activation. Poll only while parked; 40ms is
+            // imperceptible, and the parked window is never foreground during startup.
+            #[cfg(target_os = "windows")]
+            {
+                let wh = handle.clone();
+                thread::spawn(move || {
+                    let mut was_parked = false;
+                    let mut parked_since = Instant::now();
+                    loop {
+                        thread::sleep(Duration::from_millis(40));
+                        if QUITTING.load(Ordering::SeqCst) { return; }
+                        let parked = PARKED.load(Ordering::SeqCst);
+                        if parked && !was_parked { parked_since = Instant::now(); }
+                        was_parked = parked;
+                        if !parked { continue; }
+                        // Ignore Raise signals during the startup grace: a fresh --hidden launch
+                        // holds the foreground naturally and must stay parked.
+                        if !past_startup_grace() { continue; }
+                        let Some(w) = wh.get_webview_window("main") else { continue };
+                        // Foreground granted: the dock's SetForegroundWindow succeeded.
+                        if window_is_foreground(&w) {
+                            log_line("parked-watchdog: foreground detected");
+                            show_window(&wh);
+                            continue;
+                        }
+                        // Foreground refused: bring_to_front's fallback still raised us to the
+                        // top of the Z order (SWP_NOMOVE, so still off-screen). Snap back on that
+                        // too. A short grace skips the startup settle so an initial z-order blip
+                        // cannot summon the drawer by itself.
+                        if parked_since.elapsed() >= Duration::from_millis(400) && window_is_top_of_z(&w) {
+                            log_line("parked-watchdog: top-of-z detected (foreground refused)");
+                            show_window(&wh);
+                        }
+                    }
+                });
             }
 
             #[cfg(target_os = "windows")]
@@ -1179,6 +1446,12 @@ fn main() {
                             return;
                         }
                         let Some(w) = blur_handle.get_webview_window("main") else { return };
+                        // A dock Raise on the parked drawer is adopted by the parked-watchdog
+                        // (foreground OR top-of-z), which grabs the foreground synchronously.
+                        // Doing it here too races the watchdog and re-parks via blur-hide.
+                        if PARKED.load(Ordering::SeqCst) {
+                            return;
+                        }
                         if !panel_on_screen(&w) {
                             return;
                         }
@@ -1196,6 +1469,11 @@ fn main() {
                         }
                         let Some(w) = blur_handle.get_webview_window("main") else { return };
                         if !w.is_visible().unwrap_or(false) {
+                            return;
+                        }
+                        if PARKED.load(Ordering::SeqCst) {
+                            // The parked-watchdog owns Raise detection; a startup resize while the
+                            // launch foreground is held must not summon the --hidden drawer.
                             return;
                         }
                         if w.is_minimized().unwrap_or(false) {
